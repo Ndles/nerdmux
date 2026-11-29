@@ -1699,8 +1699,11 @@ fn settings_panel_edits_the_config_file() {
     });
     // Del in nerdmux's view drops its own color again.
     c.code(KeyCode::Tab);
+    c.wait_text("Theme · nerdmux only");
     c.code(KeyCode::Delete);
-    c.wait_for("the shared color back", |s| s.iter().any(|l| l.contains("accent") && l.contains("#FF8800")));
+    c.wait_for("the shared color back", |s| {
+        s.iter().any(|l| l.contains("accent") && l.contains("#FF8800") && !l.contains("#00AA00"))
+    });
     assert!(!file().contains("accent"), "{}", file());
 
     // An edit to the shared file from elsewhere shows within a second.
