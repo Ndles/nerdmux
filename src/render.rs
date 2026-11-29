@@ -50,11 +50,16 @@ pub fn diff<'a>(
     next_links: &'a [Option<Hyperlink>],
 ) -> Vec<Update<'a>> {
     let mut updates = Vec::new();
+    let width = next.area.width as usize;
     // Cells invalidated by drawing or replacing a wide character before them.
     let mut invalidated: usize = 0;
     // Cells covered by a wide character drawn just before.
     let mut to_skip: usize = 0;
     for (i, (current, previous)) in next.content.iter().zip(prev.content.iter()).enumerate() {
+        if width > 0 && i % width == 0 {
+            invalidated = 0;
+            to_skip = 0;
+        }
         let link = next_links.get(i).and_then(Option::as_ref);
         let link_changed = link != prev_links.get(i).and_then(Option::as_ref);
         if current.diff_option != CellDiffOption::Skip
@@ -63,8 +68,10 @@ pub fn diff<'a>(
         {
             let (x, y) = next.pos_of(i);
             updates.push((x, y, current, link));
+            to_skip = current.symbol().width().saturating_sub(1);
+        } else {
+            to_skip = to_skip.saturating_sub(1);
         }
-        to_skip = current.symbol().width().saturating_sub(1);
         let affected = current.symbol().width().max(previous.symbol().width());
         invalidated = affected.max(invalidated).saturating_sub(1);
     }
@@ -122,9 +129,21 @@ fn put(buf: &mut Buffer, x: u16, y: u16, text: &str, limit: u16, style: Style) -
     if y >= buf.area.height {
         return x;
     }
+    let mut last_x: Option<u16> = None;
     for c in text.chars() {
         let w = c.width().unwrap_or(0) as u16;
         if w == 0 {
+            // Attach combining marks, variation selectors, and ZWJ to the
+            // previous cell instead of dropping them.
+            if !c.is_control() {
+                if let Some(px) = last_x {
+                    if let Some(cell) = buf.cell_mut((px, y)) {
+                        let mut sym = cell.symbol().to_string();
+                        sym.push(c);
+                        cell.set_symbol(&sym);
+                    }
+                }
+            }
             continue;
         }
         if x + w > limit {
@@ -146,6 +165,7 @@ fn put(buf: &mut Buffer, x: u16, y: u16, text: &str, limit: u16, style: Style) -
                 cell.set_style(style);
             }
         }
+        last_x = Some(x);
         x += w;
     }
     x
@@ -218,21 +238,18 @@ fn badge(theme: &Theme, bg: Color) -> Style {
 /// a fade between two vivid colors stays vivid instead of passing gray. None when there is no
 /// gradient: fewer than two stops, or a stop that is not "#rrggbb".
 pub(crate) fn gradient(stops: &[Color], t: f32) -> Option<Color> {
-    if stops.len() < 2 {
+    if stops.len() < 2 || !stops.iter().all(|c| matches!(c, Color::Rgb(..))) {
         return None;
     }
-    let lab: Vec<[f32; 3]> = stops
-        .iter()
-        .map(|c| match c {
-            Color::Rgb(r, g, b) => Some(oklab([*r, *g, *b])),
-            _ => None,
-        })
-        .collect::<Option<_>>()?;
-    let pos = t.clamp(0.0, 1.0) * (lab.len() - 1) as f32;
-    let i = (pos as usize).min(lab.len() - 2);
+    let pos = t.clamp(0.0, 1.0) * (stops.len() - 1) as f32;
+    let i = (pos as usize).min(stops.len() - 2);
     let f = pos - i as f32;
+    let to_lab = |c: Color| match c {
+        Color::Rgb(r, g, b) => oklab([r, g, b]),
+        _ => unreachable!(),
+    };
     let lch = |[l, a, b]: [f32; 3]| [l, a.hypot(b), b.atan2(a)];
-    let (mut a, mut b) = (lch(lab[i]), lch(lab[i + 1]));
+    let (mut a, mut b) = (lch(to_lab(stops[i])), lch(to_lab(stops[i + 1])));
     // A gray stop has no hue of its own: borrow the other one's.
     const GRAY: f32 = 0.02;
     if a[1] < GRAY {
@@ -409,6 +426,10 @@ pub fn draw_pane(
             modifier.remove(Modifier::REVERSED | Modifier::DIM);
         }
 
+        let spacer_skip = col != 0
+            && !flags.contains(Flags::HIDDEN)
+            && x > rect.x
+            && buf.cell((x - 1, y)).is_some_and(|p| p.symbol().width() == 2);
         let Some(target) = buf.cell_mut((x, y)) else { continue };
         let wide = flags.contains(Flags::WIDE_CHAR);
         let clipped_wide = wide && col + 1 >= rect.width as usize;
@@ -416,9 +437,10 @@ pub fn draw_pane(
         target.set_diff_option(CellDiffOption::None);
         if flags.contains(Flags::WIDE_CHAR_SPACER) {
             // The second half of a wide character: the terminal fills it in
-            // when the character itself is printed, so never draw it.
+            // when the character itself is printed, so skip it only when the
+            // preceding cell actually occupies two columns here.
             target.set_symbol(" ");
-            if col != 0 && !flags.contains(Flags::HIDDEN) {
+            if spacer_skip {
                 target.set_diff_option(CellDiffOption::Skip);
             }
         } else if flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
@@ -437,7 +459,8 @@ pub fn draw_pane(
             // If combining marks or a different Unicode table would make it
             // look wider here, the diff would skip a neighboring cell, so
             // fall back to something that is certainly one cell.
-            if !wide && UnicodeWidthStr::width(scratch.as_str()) != 1 {
+            let w = UnicodeWidthStr::width(scratch.as_str());
+            if (!wide && w != 1) || (wide && w == 0) {
                 scratch.clear();
                 scratch.push(if c.width() == Some(1) { c } else { '\u{fffd}' });
             }
@@ -1613,7 +1636,6 @@ impl Caps {
     /// What the client's terminal can do, judged from its environment.
     pub fn detect(env: &[(String, String)]) -> Caps {
         let get = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
-        let truecolor = matches!(get("COLORTERM"), Some("truecolor" | "24bit"));
         let term = get("TERM").unwrap_or("");
         // Inside tmux or screen, the terminal outside is out of sight.
         let nested =
@@ -1623,11 +1645,12 @@ impl Caps {
         let by_term = ["xterm-kitty", "xterm-ghostty", "foot", "wezterm", "alacritty", "contour"]
             .iter()
             .any(|t| term.starts_with(t));
-        let by_program = matches!(get("TERM_PROGRAM"), Some("WezTerm" | "ghostty" | "vscode"));
+        let by_program = matches!(get("TERM_PROGRAM"), Some("WezTerm" | "ghostty" | "vscode" | "iTerm.app"));
         let by_marker = ["KITTY_WINDOW_ID", "ALACRITTY_WINDOW_ID", "GHOSTTY_RESOURCES_DIR", "WEZTERM_EXECUTABLE"]
             .iter()
             .any(|k| get(k).is_some());
         let vte = get("VTE_VERSION").and_then(|v| v.parse::<u32>().ok()).is_some_and(|v| v >= 5200);
+        let truecolor = matches!(get("COLORTERM"), Some("truecolor" | "24bit")) || by_term || by_program;
         Caps { truecolor, styled: !nested && (by_term || by_program || by_marker || vte) }
     }
 }
@@ -1766,7 +1789,10 @@ impl Server {
 
         let mut out = Vec::with_capacity(updates.len() * 6 + pending.len() + 64);
         // Synchronized update: the terminal applies the frame in one go.
-        out.extend_from_slice(b"\x1b[?2026h\x1b[?25l");
+        // Only hide/show the cursor when drawing cells or hiding it, so
+        // terminals without DEC 2026 do not flicker on cursor-only moves.
+        let hide_cursor = full || !updates.is_empty() || frame.cursor.is_none();
+        out.extend_from_slice(if hide_cursor { b"\x1b[?2026h\x1b[?25l" } else { b"\x1b[?2026h" });
         out.extend_from_slice(&pending);
         if full {
             out.extend_from_slice(b"\x1b[0m\x1b[2J");
@@ -1784,7 +1810,11 @@ impl Server {
                 let _ = write!(out, "\x1b[{style} q");
                 client.cursor_style = style;
             }
-            let _ = write!(out, "\x1b[{};{}H\x1b[?25h", y + 1, x + 1);
+            if hide_cursor || client.cursor.is_none() {
+                let _ = write!(out, "\x1b[{};{}H\x1b[?25h", y + 1, x + 1);
+            } else {
+                let _ = write!(out, "\x1b[{};{}H", y + 1, x + 1);
+            }
         }
         out.extend_from_slice(b"\x1b[?2026l");
 

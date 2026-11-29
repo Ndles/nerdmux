@@ -182,7 +182,7 @@ impl Default for Config {
 }
 
 #[derive(Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct Raw {
     prefix: Option<String>,
     shell: Option<String>,
@@ -207,6 +207,8 @@ struct Raw {
     restore_programs: Option<Vec<String>>,
     theme: BTreeMap<String, ThemeValue>,
     keys: RawKeys,
+    #[serde(flatten)]
+    unknown: BTreeMap<String, serde::de::IgnoredAny>,
 }
 
 /// An entry of `[theme]`: a color (`"#rrggbb"`, a name or a palette index),
@@ -223,17 +225,21 @@ pub enum ThemeValue {
 }
 
 #[derive(Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct RawKeys {
     prefix: BTreeMap<String, String>,
     direct: BTreeMap<String, String>,
+    #[serde(flatten)]
+    unknown: BTreeMap<String, serde::de::IgnoredAny>,
 }
 
 /// A theme file: a `[theme]` table and nothing else.
 #[derive(Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct ThemeFile {
     theme: BTreeMap<String, ThemeValue>,
+    #[serde(flatten)]
+    unknown: BTreeMap<String, serde::de::IgnoredAny>,
 }
 
 /// Themes built into the binary, picked by `theme.base`.
@@ -297,7 +303,12 @@ fn shared_theme_at(path: &Path, themes: Option<&Path>, warnings: &mut Vec<String
     let mut t = Theme::default();
     match std::fs::read_to_string(path) {
         Ok(text) => match toml_edit::de::from_str::<ThemeFile>(&text) {
-            Ok(file) => layer_theme(&mut t, file.theme, themes, "nerd-theme.toml", warnings),
+            Ok(file) => {
+                for key in file.unknown.keys() {
+                    warnings.push(format!("{} ignored unknown field {key:?}", path.display()));
+                }
+                layer_theme(&mut t, file.theme, themes, "nerd-theme.toml", warnings);
+            }
             Err(e) => {
                 let first = e.message().lines().next().unwrap_or("syntax error").to_string();
                 warnings.push(format!("{} ignored: {first}", path.display()));
@@ -382,6 +393,12 @@ impl Config {
                 return c;
             }
         };
+        for key in raw.unknown.keys() {
+            c.warnings.push(format!("config: unknown setting {key:?}"));
+        }
+        for key in raw.keys.unknown.keys() {
+            c.warnings.push(format!("config: unknown keys section {key:?}"));
+        }
         if let Some(p) = raw.prefix {
             match keys::parse_key(&p) {
                 Some(k) => {
@@ -806,8 +823,9 @@ mod tests {
         let c = Config::from_toml("prefix = \"ctrl+\"\n[keys.direct]\n\"alt+q\" = \"fly\"\n[theme]\naccent = 999\n");
         assert_eq!(c.warnings.len(), 3, "{:?}", c.warnings);
         assert_eq!(c.prefix, Key::alt(' '));
-        let c = Config::from_toml("no_such_setting = 1");
+        let c = Config::from_toml("prefix = \"ctrl+a\"\nno_such_setting = 1\n");
         assert_eq!(c.warnings.len(), 1);
         assert!(c.warnings[0].contains("no_such_setting"), "{:?}", c.warnings);
+        assert_eq!(c.prefix, Key::ctrl('a'));
     }
 }

@@ -115,7 +115,7 @@ pub struct Pane {
     status: status::Scanner,
     events: Arc<Mutex<Vec<TermEvent>>>,
     master: Box<dyn MasterPty + Send>,
-    writer: mpsc::Sender<Vec<u8>>,
+    writer: SyncSender<Vec<u8>>,
     pub pid: Option<u32>,
     /// Set once the child has been reaped, so its pid is never signalled again.
     reaped: Arc<AtomicBool>,
@@ -155,6 +155,9 @@ impl Pane {
         opts: SpawnOpts,
         tx: SyncSender<E>,
     ) -> anyhow::Result<Pane> {
+        if opts.command.is_empty() {
+            anyhow::bail!("empty command");
+        }
         let cols = opts.cols.max(2);
         let rows = opts.rows.max(1);
         let pair = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })?;
@@ -190,9 +193,40 @@ impl Pane {
         let name = base_name(&opts.command[0]);
         let shell = SHELLS.contains(&name.as_str());
 
-        let mut reader = pair.master.try_clone_reader()?;
+        let mut reader = match pair.master.try_clone_reader() {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        };
+        let mut pty_writer = match pair.master.take_writer() {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        };
+        // Writes go through a bounded queue + thread so a program that stops
+        // reading its input can never stall or OOM the server.
+        let (writer, writer_rx) = mpsc::sync_channel::<Vec<u8>>(256);
+        if let Err(e) = thread::Builder::new().name(format!("pane-{id}-write")).spawn(move || {
+            for data in writer_rx {
+                if pty_writer.write_all(&data).is_err() {
+                    break;
+                }
+                let _ = pty_writer.flush();
+            }
+        }) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e.into());
+        }
+
         let reader_tx = tx.clone();
-        thread::Builder::new().name(format!("pane-{id}-read")).spawn(move || {
+        if let Err(e) = thread::Builder::new().name(format!("pane-{id}-read")).spawn(move || {
             let mut buf = vec![0u8; 64 * 1024];
             loop {
                 match reader.read(&mut buf) {
@@ -207,33 +241,33 @@ impl Pane {
                 }
             }
             let _ = reader_tx.send(PaneEvent::Eof(id).into());
-        })?;
+        }) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e.into());
+        }
 
         let reaped = Arc::new(AtomicBool::new(false));
         let reaped_flag = reaped.clone();
         let exit_code = Arc::new(Mutex::new(None));
         let exit_slot = exit_code.clone();
-        thread::Builder::new().name(format!("pane-{id}-wait")).spawn(move || {
+        if let Err(e) = thread::Builder::new().name(format!("pane-{id}-wait")).spawn(move || {
             let status = child.wait();
             if let (Ok(status), Ok(mut slot)) = (status, exit_slot.lock()) {
                 *slot = Some(status.exit_code());
             }
             reaped_flag.store(true, Ordering::SeqCst);
             let _ = tx.send(PaneEvent::Exit(id).into());
-        })?;
-
-        // Writes go through a thread so a program that stops reading its
-        // input can never stall the whole server.
-        let mut pty_writer = pair.master.take_writer()?;
-        let (writer, writer_rx) = mpsc::channel::<Vec<u8>>();
-        thread::Builder::new().name(format!("pane-{id}-write")).spawn(move || {
-            for data in writer_rx {
-                if pty_writer.write_all(&data).is_err() {
-                    break;
+        }) {
+            if let Some(p) = pid.map(|p| p as i32).filter(|p| *p > 1) {
+                // SAFETY: plain signal delivery to a child we spawned.
+                unsafe {
+                    libc::kill(-p, libc::SIGKILL);
+                    libc::kill(p, libc::SIGKILL);
                 }
-                let _ = pty_writer.flush();
             }
-        })?;
+            return Err(e.into());
+        }
 
         let events = Arc::new(Mutex::new(Vec::new()));
         let config = TermConfig {
@@ -292,14 +326,14 @@ impl Pane {
 
     /// A program may start a synchronized update and never finish it; the
     /// parser buffers output meanwhile, so flush it once the timeout passes.
-    pub fn flush_stale_sync(&mut self, now: Instant) -> bool {
+    /// Returns `Some(notices)` when a stale sync was flushed.
+    pub fn flush_stale_sync(&mut self, now: Instant) -> Option<Vec<Notice>> {
         match self.parser.sync_timeout().sync_timeout() {
             Some(deadline) if now >= deadline => {
                 self.parser.stop_sync(&mut self.term);
-                self.drain_events();
-                true
+                Some(self.drain_events())
             }
-            _ => false,
+            _ => None,
         }
     }
 
@@ -341,7 +375,7 @@ impl Pane {
     /// Queue raw bytes for the program.
     pub fn write(&self, bytes: Vec<u8>) {
         if !bytes.is_empty() {
-            let _ = self.writer.send(bytes);
+            let _ = self.writer.try_send(bytes);
         }
     }
 
@@ -449,6 +483,9 @@ impl Pane {
     pub fn copy_scroll(&mut self, lines: i32) {
         let cursor = self.term.vi_mode_cursor.scroll(&self.term, lines);
         self.term.vi_mode_cursor = cursor;
+        if let Some(sel) = self.term.selection.as_mut() {
+            sel.update(cursor.point, Side::Left);
+        }
         self.term.scroll_display(Scroll::Delta(lines));
     }
 
@@ -529,17 +566,25 @@ impl Pane {
         copy.query = query.to_string();
         copy.forward = forward;
         copy.search = regex.ok();
-        self.search_next(false)
+        self.search_from(false, false)
     }
 
     pub fn search_next(&mut self, reverse: bool) -> bool {
+        self.search_from(reverse, true)
+    }
+
+    fn search_from(&mut self, reverse: bool, step: bool) -> bool {
         let Some(copy) = self.copy.as_mut() else { return false };
         let Some(regex) = copy.search.as_mut() else { return false };
         let dir = if copy.forward != reverse { GridDir::Right } else { GridDir::Left };
         let cursor = self.term.vi_mode_cursor.point;
-        let origin = match dir {
-            GridDir::Right => cursor.add(&self.term, Boundary::None, 1),
-            GridDir::Left => cursor.sub(&self.term, Boundary::None, 1),
+        let origin = if !step {
+            cursor
+        } else {
+            match dir {
+                GridDir::Right => cursor.add(&self.term, Boundary::None, 1),
+                GridDir::Left => cursor.sub(&self.term, Boundary::None, 1),
+            }
         };
         match self.term.search_next(regex, origin, dir, Side::Left, None) {
             Some(found) => {
@@ -618,30 +663,34 @@ impl Pane {
         self.foreground_pid().and_then(procinfo::cwd).or_else(|| self.pid.and_then(|p| procinfo::cwd(p as i32)))
     }
 
-    /// Re-read the foreground program's name, directory and git branch.
-    /// Returns true when any of them changed.
-    pub fn refresh_name(&mut self) -> bool {
-        // Right after the fork the child still carries our own name.
+    /// Snapshot of the PIDs to inspect off-thread for `apply_poll`.
+    /// Returns `None` during the initial 300ms grace period after spawn.
+    pub fn poll_target(&self) -> Option<(Option<i32>, Option<i32>)> {
         if self.spawned.elapsed() < Duration::from_millis(300) {
-            return false;
+            return None;
         }
+        Some((self.foreground_pid(), self.pid.map(|p| p as i32)))
+    }
+
+    /// Apply foreground program name, directory and git branch gathered
+    /// off-thread. Returns true when any of them changed.
+    pub fn apply_poll(
+        &mut self,
+        fg: Option<i32>,
+        name: Option<String>,
+        place: Option<(PathBuf, Option<String>)>,
+    ) -> bool {
         let mut changed = false;
-        let fg = self.foreground_pid();
         if !self.title.is_empty() && self.title_owner != fg {
             self.title.clear();
             changed = true;
         }
-        match fg.and_then(procinfo::name) {
-            Some(n) if n != self.name => {
+        if let Some(n) = name {
+            if n != self.name {
                 self.name = n;
                 changed = true;
             }
-            _ => {}
         }
-        let place = self.cwd().map(|dir| {
-            let branch = procinfo::git_branch(&dir);
-            (dir, branch)
-        });
         if place != self.place {
             self.place = place;
             changed = true;
@@ -652,15 +701,16 @@ impl Pane {
 
 impl Drop for Pane {
     fn drop(&mut self) {
-        // Closing the pty hangs up the foreground job. Also tell the child
-        // directly, and insist if it ignores the hint. The pid is only
-        // signalled while the child is unreaped, so it cannot have been reused.
+        // Closing the pty hangs up the foreground job. Also tell the child's
+        // process group directly, and insist if it ignores the hint. The pid is
+        // only signalled while the child is unreaped, so it cannot have been reused.
         let Some(pid) = self.pid.map(|p| p as i32).filter(|p| *p > 1) else { return };
         if self.reaped.load(Ordering::SeqCst) {
             return;
         }
-        // SAFETY: plain signal delivery to a child we spawned.
+        // SAFETY: plain signal delivery to a child process group we spawned.
         unsafe {
+            libc::kill(-pid, libc::SIGHUP);
             libc::kill(pid, libc::SIGHUP);
         }
         let reaped = self.reaped.clone();
@@ -669,6 +719,7 @@ impl Drop for Pane {
             if !reaped.load(Ordering::SeqCst) {
                 // SAFETY: as above.
                 unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
                     libc::kill(pid, libc::SIGKILL);
                 }
             }

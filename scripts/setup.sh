@@ -106,7 +106,7 @@ ask() {
 put_file() {
     path="$1"
     content="$2"
-    if [ -f "$path" ] && [ "$(cat "$path")" = "$content" ]; then
+    if [ -f "$path" ] && printf '%s\n' "$content" | cmp -s - "$path"; then
         note "unchanged: $path"
         return 0
     fi
@@ -239,11 +239,13 @@ else
             say "would download JetBrainsMono.tar.xz and unpack its .ttf files into $fonts"
         else
             tmp=$(mktemp -d)
+            trap 'rm -rf "$tmp"' EXIT
             curl -fsSL -o "$tmp/font.tar.xz" https://github.com/ryanoasis/nerd-fonts/releases/latest/download/JetBrainsMono.tar.xz
             mkdir -p "$tmp/x" "$fonts"
             tar -xJf "$tmp/font.tar.xz" -C "$tmp/x"
             cp "$tmp"/x/JetBrainsMonoNerdFont-*.ttf "$fonts/"
             rm -rf "$tmp"
+            trap - EXIT
             if command -v fc-cache >/dev/null 2>&1; then fc-cache -f "$fonts" >/dev/null; fi
             done_ "installed JetBrainsMono Nerd Font in $fonts"
             CHANGED=1
@@ -262,8 +264,27 @@ if [ "$PLATFORM" = macos ]; then
         if [ -x "$app/Contents/MacOS/alacritty" ]; then
             TERMINAL=alacritty
             TERMINAL_CMD="$app/Contents/MacOS/alacritty"
+            break
         fi
     done
+    if [ -z "$TERMINAL" ]; then
+        for app in /Applications/kitty.app "$HOME/Applications/kitty.app"; do
+            if [ -x "$app/Contents/MacOS/kitty" ]; then
+                TERMINAL=kitty
+                TERMINAL_CMD="$app/Contents/MacOS/kitty"
+                break
+            fi
+        done
+    fi
+    if [ -z "$TERMINAL" ]; then
+        for app in /Applications/Ghostty.app "$HOME/Applications/Ghostty.app"; do
+            if [ -x "$app/Contents/MacOS/ghostty" ]; then
+                TERMINAL=ghostty
+                TERMINAL_CMD="$app/Contents/MacOS/ghostty"
+                break
+            fi
+        done
+    fi
 else
     # Prefer the terminal the desktop is set up with, then the ones that can
     # drop their title bar.
@@ -288,9 +309,10 @@ else
     done_ "found $TERMINAL ($TERMINAL_CMD)"
 fi
 
-ALACRITTY_CONF="$HOME/.config/nerdmux/alacritty.toml"
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+ALACRITTY_CONF="$CONFIG_HOME/nerdmux/alacritty.toml"
 alacritty_config() {
-    own="$HOME/.config/alacritty/alacritty.toml"
+    own="$CONFIG_HOME/alacritty/alacritty.toml"
     printf '%s\n' "# Alacritty for nerdmux, written by nerdmux's setup.sh."
     if [ -f "$own" ]; then
         printf '%s\n' "# Your own ~/.config/alacritty/alacritty.toml still applies; this changes the window."
@@ -323,6 +345,17 @@ alacritty_config() {
     fi
 }
 
+# Quote a single argument for a shell command or .desktop Exec line.
+quote_arg() {
+    case "$1" in
+        *[!A-Za-z0-9_./:=+-]*)
+            printf '"%s"' "$(printf '%s' "$1" | sed 's/[\\"`$]/\\&/g')"
+            ;;
+        "") printf '""' ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
 # The command the launcher runs, and the window size for kitty and Ghostty.
 LAUNCH=""
 KITTY_SIZE=""
@@ -332,24 +365,29 @@ if [ -n "$SIZE" ]; then
     GHOSTTY_SIZE="--window-width=$COLS --window-height=$ROWS "
 fi
 if [ -n "$TERMINAL" ]; then
+    Q_TERM=$(quote_arg "$TERMINAL_CMD")
+    Q_CONF=$(quote_arg "$ALACRITTY_CONF")
+    Q_BIN=$(quote_arg "$NERDMUX")
     case "$PLATFORM:$TERMINAL" in
         hyprland:alacritty)
             # Hyprland draws no title bars; the usual Alacritty is right.
-            LAUNCH="$TERMINAL_CMD --class nerdmux -e $NERDMUX"
+            LAUNCH="$Q_TERM --class nerdmux -e $Q_BIN"
             ;;
         macos:alacritty)
             # --class is for X11 and Wayland only.
             put_file "$ALACRITTY_CONF" "$(alacritty_config)"
-            LAUNCH="$TERMINAL_CMD --config-file $ALACRITTY_CONF -e $NERDMUX"
+            LAUNCH="$Q_TERM --config-file $Q_CONF -e $Q_BIN"
             ;;
         *:alacritty)
             put_file "$ALACRITTY_CONF" "$(alacritty_config)"
-            LAUNCH="$TERMINAL_CMD --config-file $ALACRITTY_CONF --class nerdmux -e $NERDMUX"
+            LAUNCH="$Q_TERM --config-file $Q_CONF --class nerdmux -e $Q_BIN"
             ;;
-        hyprland:kitty) LAUNCH="$TERMINAL_CMD --class nerdmux $NERDMUX" ;;
-        *:kitty) LAUNCH="$TERMINAL_CMD -o hide_window_decorations=yes ${KITTY_SIZE}--class nerdmux $NERDMUX" ;;
-        hyprland:ghostty) LAUNCH="$TERMINAL_CMD --class=io.github.ndles.nerdmux -e $NERDMUX" ;;
-        *:ghostty) LAUNCH="$TERMINAL_CMD --window-decoration=none ${GHOSTTY_SIZE}--class=io.github.ndles.nerdmux -e $NERDMUX" ;;
+        hyprland:kitty) LAUNCH="$Q_TERM --class nerdmux $Q_BIN" ;;
+        macos:kitty) LAUNCH="$Q_TERM -o hide_window_decorations=yes ${KITTY_SIZE}$Q_BIN" ;;
+        *:kitty) LAUNCH="$Q_TERM -o hide_window_decorations=yes ${KITTY_SIZE}--class nerdmux $Q_BIN" ;;
+        hyprland:ghostty) LAUNCH="$Q_TERM --class=io.github.ndles.nerdmux -e $Q_BIN" ;;
+        macos:ghostty) LAUNCH="$Q_TERM --window-decoration=none ${GHOSTTY_SIZE}-e $Q_BIN" ;;
+        *:ghostty) LAUNCH="$Q_TERM --window-decoration=none ${GHOSTTY_SIZE}--class=io.github.ndles.nerdmux -e $Q_BIN" ;;
     esac
 fi
 
@@ -374,9 +412,10 @@ elif [ "$PLATFORM" = macos ]; then
 </plist>"
     # Apps opened from Finder get a bare PATH; a login shell reads the
     # profile (Homebrew and the like), as Terminal.app would.
+    MAC_LAUNCH=$(printf '%s' "$LAUNCH" | sed "s/'/'\\\\''/g")
     put_file "$app/Contents/MacOS/nerdmux" "#!/bin/sh
-# Opens nerdmux in Alacritty; written by nerdmux's setup.sh.
-exec \"\${SHELL:-/bin/zsh}\" -l -c 'exec $LAUNCH'"
+# Opens nerdmux in $TERMINAL; written by nerdmux's setup.sh.
+exec \"\${SHELL:-/bin/zsh}\" -l -c 'exec $MAC_LAUNCH'"
     run chmod +x "$app/Contents/MacOS/nerdmux"
     icns="$app/Contents/Resources/nerdmux.icns"
     if [ -f "$icns" ]; then
@@ -384,7 +423,9 @@ exec \"\${SHELL:-/bin/zsh}\" -l -c 'exec $LAUNCH'"
     elif [ "$DRY_RUN" = 1 ]; then
         say "would build $icns from $ICONS/icon-*.png"
     else
-        set_dir=$(mktemp -d)/nerdmux.iconset
+        icon_tmp=$(mktemp -d)
+        trap 'rm -rf "$icon_tmp"' EXIT
+        set_dir="$icon_tmp/nerdmux.iconset"
         mkdir -p "$set_dir"
         for s in 16 32 128 256 512; do
             cp "$ICONS/icon-$s.png" "$set_dir/icon_${s}x${s}.png"
@@ -392,10 +433,10 @@ exec \"\${SHELL:-/bin/zsh}\" -l -c 'exec $LAUNCH'"
         for s in 16 32 128 256; do
             cp "$ICONS/icon-$((s * 2)).png" "$set_dir/icon_${s}x${s}@2x.png"
         done
-        cp "$ICONS/icon-512.png" "$set_dir/icon_512x512@2x.png"
         mkdir -p "$(dirname "$icns")"
         iconutil -c icns -o "$icns" "$set_dir"
-        rm -rf "$(dirname "$set_dir")"
+        rm -rf "$icon_tmp"
+        trap - EXIT
         done_ "built $icns"
         CHANGED=1
     fi

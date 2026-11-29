@@ -409,13 +409,26 @@ pub fn load_doc(path: &Path) -> Result<DocumentMut, String> {
 }
 
 fn save_doc(path: &Path, doc: &DocumentMut) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
+    use std::io::Write;
+    // Follow symlinks so dotfile managers (Stow, Nix, Chezmoi) keep their links.
+    let target = if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
-    // Write next to the file and rename, so a crash never leaves half a config.
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, doc.to_string()).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    // Write next to the file, sync, and rename so a crash never leaves half a config.
+    let mut tmp_os = target.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.tmp", std::process::id()));
+    let tmp = std::path::PathBuf::from(tmp_os);
+    {
+        let mut f = std::fs::File::create(&tmp).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        f.write_all(doc.to_string().as_bytes()).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        f.sync_all().map_err(|e| format!("cannot sync {}: {e}", tmp.display()))?;
+    }
+    std::fs::rename(&tmp, &target).map_err(|e| format!("cannot write {}: {e}", target.display()))
 }
 
 fn get_item<'a>(doc: &'a DocumentMut, dotted: &str) -> Option<&'a Item> {

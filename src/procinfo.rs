@@ -125,6 +125,9 @@ pub fn git_branch(dir: &std::path::Path) -> Option<String> {
         if let Some(git_dir) = git_dir {
             let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
             let head = head.trim();
+            if head.is_empty() {
+                return None;
+            }
             return Some(match head.strip_prefix("ref: ") {
                 Some(r) => r.strip_prefix("refs/heads/").unwrap_or(r).to_string(),
                 None => head.chars().take(7).collect(),

@@ -38,20 +38,35 @@ const LEAVE_TAIL: &[u8] =
 /// Kitty keyboard protocol: report chords unambiguously (flag 1) together
 /// with the shifted character (flag 4). This is what makes Super and
 /// Ctrl+Shift chords reach us on terminals that support it.
-const KEYS_ON: &[u8] = b"\x1b[>5u";
-const KEYS_OFF: &[u8] = b"\x1b[<u";
+pub const KEYS_ON: &[u8] = b"\x1b[>5u";
+pub const KEYS_OFF: &[u8] = b"\x1b[<u";
 
 static EXTENDED_KEYS: AtomicBool = AtomicBool::new(false);
+static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn restore_terminal() {
-    let mut out = std::io::stdout();
-    if EXTENDED_KEYS.swap(false, Ordering::SeqCst) {
-        let _ = out.write_all(KEYS_OFF);
+    if !TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+        return;
     }
-    let _ = out.write_all(MOUSE_OFF);
-    let _ = out.write_all(LEAVE_TAIL);
+    let mut seq = Vec::with_capacity(KEYS_OFF.len() + MOUSE_OFF.len() + LEAVE_TAIL.len());
+    if EXTENDED_KEYS.swap(false, Ordering::SeqCst) {
+        seq.extend_from_slice(KEYS_OFF);
+    }
+    seq.extend_from_slice(MOUSE_OFF);
+    seq.extend_from_slice(LEAVE_TAIL);
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(&seq);
     let _ = out.flush();
     let _ = crossterm::terminal::disable_raw_mode();
+}
+
+/// Restores the terminal on any exit path, including early `?` errors.
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
 }
 
 fn spawn_server(socket: &Path) -> anyhow::Result<()> {
@@ -60,9 +75,9 @@ fn spawn_server(socket: &Path) -> anyhow::Result<()> {
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     let log = std::fs::OpenOptions::new()
         .create(true)
-        .write(true)
-        .truncate(true)
+        .append(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(socket.with_extension("log"))?;
     let exe = std::env::current_exe().context("cannot find my own executable")?;
     let mut cmd = Command::new(exe);
@@ -78,7 +93,10 @@ fn spawn_server(socket: &Path) -> anyhow::Result<()> {
     }
     // The server forks once more and its first process exits at once, so
     // waiting here returns immediately and leaves no zombie behind.
-    cmd.spawn().context("cannot start the nerdmux server")?.wait()?;
+    let status = cmd.spawn().context("cannot start the nerdmux server")?.wait()?;
+    if !status.success() {
+        bail!("the nerdmux server failed to start; see {}", socket.with_extension("log").display());
+    }
     Ok(())
 }
 
@@ -219,6 +237,7 @@ fn hello(request: Request, cols: u16, rows: u16) -> C2S {
 fn one_shot(mut stream: UnixStream, request: Request) -> anyhow::Result<i32> {
     let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
     write_msg(&mut stream, &hello(request, cols, rows))?;
+    let mut received_any = false;
     loop {
         match read_msg::<_, S2C>(&mut stream) {
             Ok(S2C::Exit { message, code }) => {
@@ -233,11 +252,14 @@ fn one_shot(mut stream: UnixStream, request: Request) -> anyhow::Result<i32> {
             }
             // Only `run` sends text, and it goes where a program's output goes.
             Ok(S2C::Output(bytes)) => {
+                received_any = true;
                 let mut out = std::io::stdout();
                 out.write_all(&bytes)?;
                 out.flush()?;
             }
-            Err(_) => return Err(ServerGone.into()),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Err(e.into()),
+            Err(_) if !received_any => return Err(ServerGone.into()),
+            Err(e) => return Err(e).context("the nerdmux server closed the connection"),
         }
     }
 }
@@ -263,6 +285,7 @@ fn interactive(mut stream: UnixStream, request: Request) -> anyhow::Result<i32> 
             return Ok(code);
         }
         Ok(S2C::Output(bytes)) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Err(e.into()),
         Err(_) => return Err(ServerGone.into()),
     };
 
@@ -273,15 +296,19 @@ fn interactive(mut stream: UnixStream, request: Request) -> anyhow::Result<i32> 
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
     crossterm::terminal::enable_raw_mode().context("cannot switch the terminal to raw mode")?;
+    TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
+    let _guard = TerminalGuard;
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_terminal();
         default_hook(info);
     }));
     // `kill` or a closing terminal should still leave the terminal usable.
-    if let Ok(mut signals) =
-        signal_hook::iterator::Signals::new([signal_hook::consts::SIGTERM, signal_hook::consts::SIGHUP])
-    {
+    if let Ok(mut signals) = signal_hook::iterator::Signals::new([
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGHUP,
+        signal_hook::consts::SIGINT,
+    ]) {
         thread::Builder::new().name("signals".into()).spawn(move || {
             if signals.forever().next().is_some() {
                 restore_terminal();
@@ -342,7 +369,7 @@ fn interactive(mut stream: UnixStream, request: Request) -> anyhow::Result<i32> 
             Err(_) => break ("[lost the nerdmux server]".to_string(), 1),
         }
     };
-    restore_terminal();
+    drop(_guard);
     if !message.is_empty() {
         println!("{message}");
     }
@@ -364,6 +391,7 @@ pub fn run(socket: &Path, request: Request) -> anyhow::Result<i32> {
     if attaches && nests && std::env::var_os("NERDMUX").is_some_and(|v| !v.is_empty()) {
         bail!("already inside nerdmux; use the session manager (Alt+Space s) to change session, or unset $NERDMUX to nest anyway");
     }
+    let retryable = !matches!(request, Request::Run { .. } | Request::Send { .. });
     let mut attempt = 0;
     loop {
         attempt += 1;
@@ -377,7 +405,7 @@ pub fn run(socket: &Path, request: Request) -> anyhow::Result<i32> {
         };
         let result = if attaches { interactive(stream, request.clone()) } else { one_shot(stream, request.clone()) };
         match result {
-            Err(e) if e.is::<ServerGone>() && attempt < 3 => thread::sleep(Duration::from_millis(150)),
+            Err(e) if retryable && e.is::<ServerGone>() && attempt < 3 => thread::sleep(Duration::from_millis(150)),
             other => return other,
         }
     }

@@ -125,7 +125,7 @@ impl Terminal {
     /// Draws a screen the program has held back too long (a synchronized
     /// update it never finished). Call it now and then; true means redraw.
     pub fn tick(&mut self, now: Instant) -> bool {
-        self.pane.flush_stale_sync(now)
+        self.pane.flush_stale_sync(now).is_some()
     }
 
     /// The title the program set, as it sent it: clean it before drawing it

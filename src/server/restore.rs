@@ -36,6 +36,11 @@ pub struct SnapState {
     placeholder: Option<SessionId>,
     /// Set by SIGTERM or SIGINT: stop at once and leave the snapshot alone.
     pub terminating: Arc<AtomicBool>,
+    /// Set when `snapshot_end` runs so an in-flight background save does not
+    /// recreate the live snapshot after a clean shutdown.
+    ended: Arc<AtomicBool>,
+    /// Prevents overlapping background snapshot save threads.
+    saving: Arc<AtomicBool>,
     /// The server ends because it was told to (`kill-server`).
     pub clean: bool,
     /// The server ends because of a failure: keep the snapshot.
@@ -78,6 +83,8 @@ impl SnapState {
             typing: HashMap::new(),
             placeholder: None,
             terminating,
+            ended: Arc::new(AtomicBool::new(false)),
+            saving: Arc::new(AtomicBool::new(false)),
             clean: false,
             failed: false,
             delay: Duration::from_millis(ms),
@@ -109,7 +116,26 @@ impl Server {
             return;
         }
         if live.exists() {
-            let _ = std::fs::rename(&live, &restorable);
+            if restorable.exists() {
+                // Keep any un-restored sessions from an earlier crash alongside
+                // the newly crashed ones instead of overwriting them.
+                match (snapshot::load(&restorable), snapshot::load(&live)) {
+                    (Some(mut prev), Some(mut cur)) => {
+                        cur.sessions.append(&mut prev.sessions);
+                        if snapshot::save(&restorable, &cur).is_ok() {
+                            let _ = std::fs::remove_file(&live);
+                        }
+                    }
+                    (None, Some(_)) => {
+                        let _ = std::fs::rename(&live, &restorable);
+                    }
+                    (_, None) => {
+                        let _ = std::fs::remove_file(&live);
+                    }
+                }
+            } else {
+                let _ = std::fs::rename(&live, &restorable);
+            }
         }
         self.snap.restorable = snapshot::load(&restorable).filter(|s| !s.sessions.is_empty());
         self.snap.files = Some((live, restorable));
@@ -118,6 +144,7 @@ impl Server {
     /// When the server stops. A clean end removes the snapshot; being told
     /// to stop, or failing, leaves it to be offered next time.
     pub(super) fn snapshot_end(&mut self) {
+        self.snap.ended.store(true, Ordering::SeqCst);
         let Some((live, _)) = self.snap.files.clone() else { return };
         if self.snap.terminating() || self.snap.failed {
             return;
@@ -133,6 +160,12 @@ impl Server {
                 }
                 thread::sleep(Duration::from_millis(25));
             }
+        }
+        // Wait briefly for any in-flight save thread to notice `ended` before
+        // deleting `live`.
+        let wait = Instant::now() + Duration::from_millis(500);
+        while self.snap.saving.load(Ordering::SeqCst) && Instant::now() < wait {
+            thread::sleep(Duration::from_millis(10));
         }
         let _ = std::fs::remove_file(&live);
     }
@@ -188,19 +221,40 @@ impl Server {
 
     fn save_snapshot(&mut self) {
         let Some((live, _)) = self.snap.files.clone() else { return };
-        let snap = self.capture();
-        if let Err(e) = snapshot::save(&live, &snap) {
-            eprintln!("nerdmux: cannot save the sessions to {}: {e}", live.display());
+        if self.snap.saving.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            // A save is already in progress; try again on the next tick.
+            self.snap.due = Some(Instant::now() + Duration::from_millis(250));
+            return;
         }
+        let (mut snap, probes) = self.capture_async();
         self.snap.last_save = Instant::now();
+        let saving = self.snap.saving.clone();
+        let terminating = self.snap.terminating.clone();
+        let ended = self.snap.ended.clone();
+        if thread::Builder::new()
+            .name("snap-save".into())
+            .spawn(move || {
+                fill_probes(&mut snap, &probes);
+                if !terminating.load(Ordering::SeqCst) && !ended.load(Ordering::SeqCst) {
+                    if let Err(e) = snapshot::save(&live, &snap) {
+                        eprintln!("nerdmux: cannot save the sessions to {}: {e}", live.display());
+                    }
+                }
+                saving.store(false, Ordering::SeqCst);
+            })
+            .is_err()
+        {
+            self.snap.saving.store(false, Ordering::SeqCst);
+        }
     }
 
-    fn capture(&mut self) -> Snapshot {
+    fn capture_async(&mut self) -> (Snapshot, Vec<PaneProbe>) {
         let panes = &self.panes;
         self.snap.text.retain(|pid, _| panes.contains_key(pid));
         let shapes: Vec<(String, usize, Vec<Window>)> =
             self.sessions.iter().map(|s| (s.name.clone(), s.active_index(), s.windows.clone())).collect();
         let mut sessions = Vec::new();
+        let mut probes = Vec::new();
         for (name, active, windows) in shapes {
             let windows = windows
                 .iter()
@@ -208,17 +262,17 @@ impl Server {
                     name: w.name.clone(),
                     active: w.layout.panes().iter().position(|p| *p == w.active).unwrap_or(0),
                     zoomed: w.zoomed,
-                    layout: self.saved_node(&w.layout),
+                    layout: self.saved_node(&w.layout, &mut probes),
                 })
                 .collect();
             sessions.push(SavedSession { name, active, windows });
         }
-        Snapshot { version: snapshot::VERSION, saved: snapshot::now(), sessions }
+        (Snapshot { version: snapshot::VERSION, saved: snapshot::now(), sessions }, probes)
     }
 
-    fn saved_node(&mut self, node: &Node) -> SavedNode {
+    fn saved_node(&mut self, node: &Node, probes: &mut Vec<PaneProbe>) -> SavedNode {
         match node {
-            Node::Leaf(pid) => SavedNode::Pane(self.saved_pane(*pid)),
+            Node::Leaf(pid) => SavedNode::Pane(self.saved_pane(*pid, probes)),
             Node::Split { axis, ratio, a, b } => SavedNode::Split {
                 split: match axis {
                     Axis::Horizontal => "right",
@@ -226,22 +280,24 @@ impl Server {
                 }
                 .into(),
                 ratio: *ratio,
-                a: Box::new(self.saved_node(a)),
-                b: Box::new(self.saved_node(b)),
+                a: Box::new(self.saved_node(a, probes)),
+                b: Box::new(self.saved_node(b, probes)),
             },
         }
     }
 
-    fn saved_pane(&mut self, pid: PaneId) -> SavedPane {
-        let Some(pane) = self.panes.get_mut(&pid) else { return SavedPane::default() };
-        let cwd = pane.cwd().map(|p| p.to_string_lossy().into_owned());
-        let command = foreground_command(pane);
+    fn saved_pane(&mut self, pid: PaneId, probes: &mut Vec<PaneProbe>) -> SavedPane {
+        let Some(pane) = self.panes.get_mut(&pid) else {
+            probes.push(PaneProbe { shell: None, fg: None });
+            return SavedPane::default();
+        };
+        probes.push(PaneProbe { shell: pane.pid.map(|p| p as i32), fg: pane.foreground_pid() });
         let fresh = pane.printed || !self.snap.text.contains_key(&pid);
         if fresh && !pane.mode().contains(TermMode::ALT_SCREEN) {
             self.snap.text.insert(pid, snapshot::pane_text(&pane.term));
             pane.printed = false;
         }
-        SavedPane { cwd, command, text: self.snap.text.get(&pid).cloned().unwrap_or_default() }
+        SavedPane { cwd: None, command: Vec::new(), text: self.snap.text.get(&pid).cloned().unwrap_or_default() }
     }
 
     // ----- bringing sessions back ------------------------------------------
@@ -311,21 +367,23 @@ impl Server {
         });
 
         let mut first = None;
+        let mut succeeded = BTreeSet::new();
         let mut failed = Vec::new();
-        for i in &picks {
-            let Some(saved) = snap.sessions.get(*i) else { continue };
+        for &i in &picks {
+            let Some(saved) = snap.sessions.get(i) else { continue };
             match self.rebuild_session(saved, &env, &cwd, cols, rows) {
                 Some(sid) => {
+                    succeeded.insert(i);
                     first.get_or_insert(sid);
                 }
                 None => failed.push(saved.name.clone()),
             }
         }
 
-        // What was restored is no longer offered.
+        // Only what was actually restored is removed; failed ones stay for retry.
         let mut rest = snap.clone();
         rest.sessions =
-            snap.sessions.iter().enumerate().filter(|(i, _)| !picks.contains(i)).map(|(_, s)| s.clone()).collect();
+            snap.sessions.iter().enumerate().filter(|(i, _)| !succeeded.contains(i)).map(|(_, s)| s.clone()).collect();
         if let Some((_, path)) = &self.snap.files {
             if rest.sessions.is_empty() {
                 let _ = std::fs::remove_file(path);
@@ -371,10 +429,11 @@ impl Server {
         cols: u16,
         rows: u16,
     ) -> Option<SessionId> {
-        let mut name = saved.name.clone();
-        let mut n = 2;
+        let base = sanitize_session_base(&saved.name);
+        let mut name = if valid_name(&saved.name) { saved.name.clone() } else { base.clone() };
+        let mut n = 2u32;
         while !valid_name(&name) || self.sessions.iter().any(|s| s.name == name) {
-            name = format!("{}-{n}", saved.name.chars().take(56).collect::<String>());
+            name = format!("{base}-{n}");
             n += 1;
         }
         let sid = self.id();
@@ -469,10 +528,60 @@ impl Server {
     }
 }
 
+/// PIDs captured on the main thread for off-thread `/proc` inspection.
+struct PaneProbe {
+    shell: Option<i32>,
+    fg: Option<i32>,
+}
+
+fn fill_probes(snap: &mut Snapshot, probes: &[PaneProbe]) {
+    fn walk(node: &mut SavedNode, probes: &mut std::slice::Iter<'_, PaneProbe>) {
+        match node {
+            SavedNode::Pane(saved) => {
+                if let Some(p) = probes.next() {
+                    let cwd = p.fg.and_then(procinfo::cwd).or_else(|| p.shell.and_then(procinfo::cwd));
+                    saved.cwd = cwd.map(|d| d.to_string_lossy().into_owned());
+                    saved.command = foreground_command(p.shell, p.fg);
+                }
+            }
+            SavedNode::Split { a, b, .. } => {
+                walk(a, probes);
+                walk(b, probes);
+            }
+        }
+    }
+    let mut it = probes.iter();
+    for s in &mut snap.sessions {
+        for w in &mut s.windows {
+            walk(&mut w.layout, &mut it);
+        }
+    }
+}
+
+/// Sanitize a saved session name so `format!("{base}-{n}")` is always valid
+/// (no control chars, <= 52 UTF-8 bytes so appending `-<n>` stays <= 64 bytes).
+fn sanitize_session_base(raw: &str) -> String {
+    let mut out = String::new();
+    for c in raw.chars() {
+        if c.is_control() {
+            continue;
+        }
+        if out.len() + c.len_utf8() > 52 {
+            break;
+        }
+        out.push(c);
+    }
+    if out.is_empty() {
+        "restored".into()
+    } else {
+        out
+    }
+}
+
 /// The program in the foreground of `pane` with its arguments, or nothing
 /// when that is the shell itself or a pipeline.
-fn foreground_command(pane: &Pane) -> Vec<String> {
-    let (Some(shell), Some(fg)) = (pane.pid.map(|p| p as i32), pane.foreground_pid()) else { return Vec::new() };
+fn foreground_command(shell: Option<i32>, fg: Option<i32>) -> Vec<String> {
+    let (Some(shell), Some(fg)) = (shell, fg) else { return Vec::new() };
     if fg == shell || procinfo::group_children(fg, shell) > 1 {
         return Vec::new();
     }

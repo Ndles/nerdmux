@@ -298,7 +298,7 @@ pub fn main() {
                     "--enter" => enter = true,
                     "--interrupt" => interrupt = true,
                     "--" => {
-                        words = it.cloned().collect();
+                        words.extend(it.cloned());
                         break;
                     }
                     other if other.starts_with('-') => fail(&format!("unknown option {other}; put text after --")),
