@@ -237,6 +237,13 @@ impl Node {
     }
 
     pub fn swap(&mut self, x: PaneId, y: PaneId) {
+        if x == y || !self.contains(x) || !self.contains(y) {
+            return;
+        }
+        self.swap_inner(x, y);
+    }
+
+    fn swap_inner(&mut self, x: PaneId, y: PaneId) {
         match self {
             Node::Leaf(id) => {
                 if *id == x {
@@ -246,8 +253,8 @@ impl Node {
                 }
             }
             Node::Split { a, b, .. } => {
-                a.swap(x, y);
-                b.swap(x, y);
+                a.swap_inner(x, y);
+                b.swap_inner(x, y);
             }
         }
     }
@@ -391,6 +398,15 @@ pub fn neighbor(
     rank: impl Fn(PaneId) -> u64,
 ) -> Option<PaneId> {
     let cur = panes.iter().find(|(id, _)| *id == from)?.1;
+    // If the focused pane collapsed to zero size on a tiny terminal, jump to
+    // any visible pane instead of trapping focus.
+    if cur.width == 0 || cur.height == 0 {
+        return panes
+            .iter()
+            .filter(|(id, r)| *id != from && r.width > 0 && r.height > 0)
+            .max_by_key(|(id, _)| rank(*id))
+            .map(|(id, _)| *id);
+    }
     let right = |r: Rect| r.x + r.width;
     let bottom = |r: Rect| r.y + r.height;
     let overlap_v = |r: Rect| r.y < bottom(cur) && cur.y < bottom(r);
@@ -541,6 +557,16 @@ mod tests {
                 assert_eq!(g.panes.len(), 5);
             }
         }
+    }
+
+    #[test]
+    fn swap_ignores_missing_pane() {
+        let mut n = Node::Leaf(1);
+        assert!(n.split(1, Axis::Horizontal, 2));
+        n.swap(1, 999);
+        assert_eq!(n.panes(), vec![1, 2]);
+        n.swap(1, 2);
+        assert_eq!(n.panes(), vec![2, 1]);
     }
 
     #[test]

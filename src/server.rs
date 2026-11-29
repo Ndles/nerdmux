@@ -24,14 +24,13 @@ use alacritty_terminal::vi_mode::ViMotion;
 use base64::Engine;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use std::collections::BTreeSet;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::Write;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -46,24 +45,19 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// Frames a client may have in flight before it is considered behind.
 const MAX_BACKLOG: usize = 2;
 const STALE_POLL: Duration = Duration::from_millis(30);
+/// Maximum number of unauthenticated connections awaiting `Hello`.
+const MAX_PENDING_CONNS: usize = 64;
+
+type PanePollEntry = (PaneId, Option<i32>, Option<String>, Option<(PathBuf, Option<String>)>);
 
 pub enum Event {
-    PtyOutput(PaneId, Vec<u8>),
-    PtyEof(PaneId),
-    ChildExit(PaneId),
+    PtyWake,
     NewClient(UnixStream),
     ClientMsg(ClientId, C2S),
     ClientGone(ClientId),
-}
-
-impl From<PaneEvent> for Event {
-    fn from(e: PaneEvent) -> Event {
-        match e {
-            PaneEvent::Output(id, bytes) => Event::PtyOutput(id, bytes),
-            PaneEvent::Eof(id) => Event::PtyEof(id),
-            PaneEvent::Exit(id) => Event::ChildExit(id),
-        }
-    }
+    GnomeCheck(ClientId, Option<bool>),
+    PaneInfo(Vec<PanePollEntry>),
+    Wake,
 }
 
 /// A client waiting for a pane to end. A program's exit can overtake its last
@@ -71,6 +65,7 @@ impl From<PaneEvent> for Event {
 /// the terminal, which ends the output too; `grace` is the backstop, so that a
 /// terminal left open some other way cannot keep the client waiting forever.
 struct RunWait {
+    client: ClientId,
     link: Link,
     eof: bool,
     exited: bool,
@@ -216,11 +211,13 @@ pub enum Drag {
 
 /// The sending half of a client connection. `queued` counts messages the
 /// writer thread has not finished writing, so the server can tell when a
-/// client is not keeping up.
+/// client is not keeping up. `exit` guarantees a final `Exit` is delivered
+/// even when the frame queue is full.
 #[derive(Clone)]
 pub struct Link {
     tx: SyncSender<S2C>,
     queued: Arc<AtomicUsize>,
+    exit: Arc<Mutex<Option<(String, i32)>>>,
 }
 
 impl Link {
@@ -229,6 +226,14 @@ impl Link {
         self.tx.try_send(msg).inspect_err(|_| {
             self.queued.fetch_sub(1, Ordering::SeqCst);
         })
+    }
+
+    fn send_exit(&self, message: String, code: i32) {
+        if let Err(TrySendError::Full(S2C::Exit { message, code })) = self.send(S2C::Exit { message, code }) {
+            if let Ok(mut slot) = self.exit.lock() {
+                *slot = Some((message, code));
+            }
+        }
     }
 
     fn backlog(&self) -> usize {
@@ -289,6 +294,12 @@ pub struct Server {
     /// Panes started by `nerdmux run`, whose client is waiting for them to end.
     runs: HashMap<PaneId, RunWait>,
     tx: SyncSender<Event>,
+    /// Dedicated PTY event channel + coalesced queue so noisy panes never
+    /// starve client input, `accept`, or `kill-server`.
+    pty_tx: SyncSender<PaneEvent>,
+    pty_queue: Arc<Mutex<VecDeque<PaneEvent>>>,
+    /// Prevents piling up background CWD/git poll threads if a mount stalls.
+    poll_busy: Arc<AtomicBool>,
     socket: String,
     next_id: u32,
     clock: u64,
@@ -299,9 +310,9 @@ pub struct Server {
     started: Instant,
     had_session: bool,
     last_poll: Instant,
-    /// When the shared theme file last changed, to follow edits made
+    /// When the shared theme or config file last changed, to follow edits made
     /// elsewhere (by hand, or by another tool).
-    theme_changed: Option<std::time::SystemTime>,
+    theme_changed: (Option<std::time::SystemTime>, Option<std::time::SystemTime>),
     /// The snapshot of the sessions kept on disk, and restoring from it.
     snap: restore::SnapState,
 }
@@ -317,9 +328,10 @@ pub fn window_area(status: StatusPos, cols: u16, rows: u16) -> Rect {
 }
 
 /// A path with the home directory written as `~`.
-/// When the shared theme file last changed; `None` while there is none.
-fn theme_mtime() -> Option<std::time::SystemTime> {
-    std::fs::metadata(crate::config::shared_theme_path()).and_then(|m| m.modified()).ok()
+/// When the shared theme and config files last changed; `None` while absent.
+fn theme_mtime() -> (Option<std::time::SystemTime>, Option<std::time::SystemTime>) {
+    let mtime = |p: PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    (mtime(crate::config::shared_theme_path()), mtime(crate::config::config_path()))
 }
 
 /// What the panel says after writing `key`: where it went, for a theme
@@ -362,10 +374,12 @@ const GNOME_LEADER: Key = Key::ctrl(' ');
 fn gnome_takes_alt_space(env: &[(String, String)]) -> Option<bool> {
     let get = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
     let gnome = get("XDG_CURRENT_DESKTOP").is_some_and(|d| d.to_ascii_lowercase().contains("gnome"));
-    if !gnome || get("SSH_CONNECTION").is_some() || !find_in_path("gsettings") {
+    if !gnome || get("SSH_CONNECTION").is_some() {
         return None;
     }
     let out = std::process::Command::new("gsettings")
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .args(["get", "org.gnome.desktop.wm.keybindings", "activate-window-menu"])
         .stderr(std::process::Stdio::null())
         .output()
@@ -425,6 +439,34 @@ impl Server {
     /// `terminating` is set when the server is told to stop (SIGTERM).
     pub fn new(socket: String, tx: SyncSender<Event>, terminating: Arc<AtomicBool>) -> Server {
         let now = Instant::now();
+        let (pty_tx, pty_rx) = mpsc::sync_channel::<PaneEvent>(256);
+        let pty_queue: Arc<Mutex<VecDeque<PaneEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let queue = pty_queue.clone();
+        let wake_tx = tx.clone();
+        let _ = thread::Builder::new().name("pty-mux".into()).spawn(move || {
+            for ev in pty_rx {
+                let notify = if let Ok(mut q) = queue.lock() {
+                    let was_empty = q.is_empty();
+                    match (q.back_mut(), ev) {
+                        (Some(PaneEvent::Output(prev_id, prev_bytes)), PaneEvent::Output(id, bytes))
+                            if *prev_id == id && prev_bytes.len() < 256 * 1024 =>
+                        {
+                            prev_bytes.extend_from_slice(&bytes);
+                        }
+                        (_, ev) => q.push_back(ev),
+                    }
+                    was_empty
+                } else {
+                    break;
+                };
+                if notify && wake_tx.try_send(Event::PtyWake).is_err() {
+                    // Main channel full or disconnected; if disconnected, stop.
+                    if matches!(wake_tx.try_send(Event::PtyWake), Err(TrySendError::Disconnected(_))) {
+                        break;
+                    }
+                }
+            }
+        });
         let mut server = Server {
             config: Config::load(),
             gnome_took_leader: false,
@@ -435,6 +477,9 @@ impl Server {
             layout_pending: BTreeSet::new(),
             runs: HashMap::new(),
             tx,
+            pty_tx,
+            pty_queue,
+            poll_busy: Arc::new(AtomicBool::new(false)),
             socket,
             next_id: 1,
             clock: 1,
@@ -532,7 +577,7 @@ impl Server {
         let _ = std::fs::remove_file(&self.socket);
         let message = self.shutdown.take().unwrap_or_else(|| "[server exited]".into());
         for (_, c) in std::mem::take(&mut self.clients) {
-            let _ = c.link.send(S2C::Exit { message: message.clone(), code: 0 });
+            c.link.send_exit(message.clone(), 0);
         }
         self.panes.clear();
         // Give writer threads a moment to deliver the goodbye.
@@ -604,8 +649,7 @@ impl Server {
         let ids: Vec<PaneId> = self.runs.keys().copied().collect();
         for id in ids {
             let run = &self.runs[&id];
-            let (grace_over, timed_out) =
-                (run.grace.is_some_and(|t| now >= t), run.deadline.is_some_and(|t| now >= t));
+            let (grace_over, timed_out) = (run.grace.is_some_and(|t| now >= t), run.deadline.is_some_and(|t| now >= t));
             if !self.panes.contains_key(&id) {
                 let run = self.runs.remove(&id).expect("listed above");
                 let message = format!("nerdmux: pane {id} was closed before its program ended");
@@ -646,9 +690,21 @@ impl Server {
                 }
             }
         }
-        for p in self.panes.values_mut() {
-            if p.flush_stale_sync(now) {
+        let mut stale_notices: Vec<(PaneId, Vec<Notice>)> = Vec::new();
+        for (&id, p) in self.panes.iter_mut() {
+            if let Some(notices) = p.flush_stale_sync(now) {
                 self.dirty = true;
+                if !notices.is_empty() {
+                    stale_notices.push((id, notices));
+                }
+            }
+        }
+        for (id, notices) in stale_notices {
+            for n in notices {
+                match n {
+                    Notice::Bell => self.bell(id),
+                    Notice::Clipboard(text) => self.set_clipboard(text, None),
+                }
             }
         }
         if now.duration_since(self.last_poll) >= Duration::from_millis(500) {
@@ -669,12 +725,45 @@ impl Server {
                 }
                 self.dirty = true;
             }
-            for s in &self.sessions {
-                for w in &s.windows {
-                    if let Some(p) = self.panes.get_mut(&w.active) {
-                        if p.refresh_name() {
-                            self.dirty = true;
+            // Poll foreground program name, CWD and git branch off the main
+            // loop so a stalled NFS/FUSE mount can never freeze the server.
+            if self.poll_busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                let mut targets: Vec<(PaneId, Option<i32>, Option<i32>)> = Vec::new();
+                for s in &self.sessions {
+                    for w in &s.windows {
+                        if let Some((fg, shell_pid)) = self.panes.get(&w.active).and_then(|p| p.poll_target()) {
+                            targets.push((w.active, fg, shell_pid));
                         }
+                    }
+                }
+                if targets.is_empty() {
+                    self.poll_busy.store(false, Ordering::SeqCst);
+                } else {
+                    let tx = self.tx.clone();
+                    let busy = self.poll_busy.clone();
+                    if thread::Builder::new()
+                        .name("pane-poll".into())
+                        .spawn(move || {
+                            let results: Vec<PanePollEntry> = targets
+                                .into_iter()
+                                .map(|(id, fg, shell_pid)| {
+                                    let name = fg.and_then(crate::procinfo::name);
+                                    let dir = fg
+                                        .and_then(crate::procinfo::cwd)
+                                        .or_else(|| shell_pid.and_then(crate::procinfo::cwd));
+                                    let place = dir.map(|d| {
+                                        let branch = crate::procinfo::git_branch(&d);
+                                        (d, branch)
+                                    });
+                                    (id, fg, name, place)
+                                })
+                                .collect();
+                            busy.store(false, Ordering::SeqCst);
+                            let _ = tx.send(Event::PaneInfo(results));
+                        })
+                        .is_err()
+                    {
+                        self.poll_busy.store(false, Ordering::SeqCst);
                     }
                 }
             }
@@ -688,9 +777,9 @@ impl Server {
         }
     }
 
-    fn handle(&mut self, ev: Event) {
+    fn handle_pty_event(&mut self, ev: PaneEvent) {
         match ev {
-            Event::PtyOutput(id, bytes) => {
+            PaneEvent::Output(id, bytes) => {
                 let Some(pane) = self.panes.get_mut(&id) else { return };
                 let notices = pane.feed(&bytes);
                 self.dirty = true;
@@ -702,44 +791,117 @@ impl Server {
                     }
                 }
             }
-            Event::PtyEof(id) => {
+            PaneEvent::Eof(id) => {
                 if !self.run_ended(id, true) {
                     self.close_pane(id);
                 }
             }
-            Event::ChildExit(id) => {
+            PaneEvent::Exit(id) => {
                 if !self.run_ended(id, false) {
                     self.close_pane(id);
                 }
             }
+        }
+    }
+
+    fn drain_pty(&mut self) {
+        let mut batch = Vec::new();
+        let mut more = false;
+        if let Ok(mut q) = self.pty_queue.lock() {
+            for _ in 0..64 {
+                match q.pop_front() {
+                    Some(ev) => batch.push(ev),
+                    None => break,
+                }
+            }
+            more = !q.is_empty();
+        }
+        for ev in batch {
+            self.handle_pty_event(ev);
+        }
+        if more {
+            let _ = self.tx.try_send(Event::PtyWake);
+        }
+    }
+
+    fn handle(&mut self, ev: Event) {
+        match ev {
+            Event::PtyWake => self.drain_pty(),
             Event::NewClient(stream) => self.accept(stream),
             Event::ClientMsg(id, msg) => self.client_msg(id, msg),
             Event::ClientGone(id) => {
                 self.conns.remove(&id);
-                if self.clients.remove(&id).is_some() {
+                self.runs.retain(|_, r| r.client != id);
+                if let Some(gone) = self.clients.remove(&id) {
+                    if let Some(&other) =
+                        self.clients.iter().find(|(_, c)| c.session == gone.session).map(|(cid, _)| cid)
+                    {
+                        self.adopt_client_size(other);
+                    }
                     self.dirty = true;
                 }
             }
+            Event::GnomeCheck(id, taken) => {
+                if let Some(taken) = taken {
+                    self.gnome_took_leader = taken;
+                    self.pick_leader();
+                    let text = match (taken, self.config.prefix_chosen) {
+                        (true, false) => Some(format!(
+                            "GNOME keeps Alt+Space for its window menu, so the leader is {} here",
+                            keys::key_label(GNOME_LEADER)
+                        )),
+                        (true, true) if self.config.prefix == Key::alt(' ') => Some(
+                            "GNOME keeps Alt+Space for its window menu: free it, or set another prefix".to_string(),
+                        ),
+                        _ => None,
+                    };
+                    if let (Some(text), Some(c)) = (text, self.clients.get_mut(&id)) {
+                        c.message = Some((text, Instant::now() + MESSAGE_TIME * 3));
+                        self.dirty = true;
+                    }
+                }
+            }
+            Event::PaneInfo(entries) => {
+                for (id, fg, name, place) in entries {
+                    if let Some(p) = self.panes.get_mut(&id) {
+                        if p.apply_poll(fg, name, place) {
+                            self.dirty = true;
+                        }
+                    }
+                }
+            }
+            Event::Wake => {}
         }
     }
 
     // ===== connections ======================================================
 
     fn accept(&mut self, stream: UnixStream) {
+        if self.conns.len() >= MAX_PENDING_CONNS {
+            return;
+        }
         let id = self.id();
         let Ok(mut read_half) = stream.try_clone() else { return };
         let mut write_half = stream;
+        let _ = read_half.set_read_timeout(Some(Duration::from_secs(5)));
         let events = self.tx.clone();
-        let reader = thread::Builder::new().name(format!("client-{id}-read")).spawn(move || loop {
-            match read_msg::<_, C2S>(&mut read_half) {
-                Ok(msg) => {
-                    if events.send(Event::ClientMsg(id, msg)).is_err() {
+        let reader = thread::Builder::new().name(format!("client-{id}-read")).spawn(move || {
+            let mut said_hello = false;
+            loop {
+                match read_msg::<_, C2S>(&mut read_half) {
+                    Ok(msg) => {
+                        if !said_hello && matches!(msg, C2S::Hello { .. }) {
+                            said_hello = true;
+                            let _ = read_half.set_read_timeout(None);
+                        }
+                        if events.send(Event::ClientMsg(id, msg)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = events.send(Event::ClientGone(id));
                         break;
                     }
-                }
-                Err(_) => {
-                    let _ = events.send(Event::ClientGone(id));
-                    break;
                 }
             }
         });
@@ -751,20 +913,43 @@ impl Server {
         // everyone else.
         let (tx, rx) = mpsc::sync_channel::<S2C>(16);
         let queued = Arc::new(AtomicUsize::new(0));
+        let exit = Arc::new(Mutex::new(None));
         let written = queued.clone();
+        let pending_exit = exit.clone();
         let writer = thread::Builder::new().name(format!("client-{id}-write")).spawn(move || {
+            let mut sent_exit = false;
             for msg in rx {
                 let last = matches!(msg, S2C::Exit { .. });
                 let failed = write_msg(&mut write_half, &msg).is_err();
                 written.fetch_sub(1, Ordering::SeqCst);
-                if failed || last {
+                if last {
+                    sent_exit = true;
                     break;
+                }
+                if failed {
+                    break;
+                }
+                if let Some((message, code)) = pending_exit.lock().ok().and_then(|mut s| s.take()) {
+                    let _ = write_msg(&mut write_half, &S2C::Exit { message, code });
+                    sent_exit = true;
+                    break;
+                }
+            }
+            if !sent_exit {
+                if let Some((message, code)) = pending_exit.lock().ok().and_then(|mut s| s.take()) {
+                    let _ = write_msg(&mut write_half, &S2C::Exit { message, code });
                 }
             }
             let _ = write_half.shutdown(std::net::Shutdown::Both);
         });
-        if writer.is_ok() {
-            self.conns.insert(id, Link { tx, queued });
+        match writer {
+            Ok(_) => {
+                self.conns.insert(id, Link { tx, queued, exit });
+            }
+            Err(_) => {
+                // Unblock the already-spawned reader thread immediately.
+                let _ = self.tx.try_send(Event::ClientGone(id));
+            }
         }
     }
 
@@ -772,11 +957,11 @@ impl Server {
         match msg {
             C2S::Hello { version, cols, rows, cwd, env, request } => {
                 let Some(link) = self.conns.remove(&id) else { return };
-                if version != PROTOCOL_VERSION {
+                if version != PROTOCOL_VERSION && !matches!(request, Request::KillServer) {
                     let message =
                         "nerdmux: this client and the running server are different versions; run `nerdmux kill-server` and start again"
                             .to_string();
-                    let _ = link.send(S2C::Exit { message, code: 1 });
+                    link.send_exit(message, 1);
                     return;
                 }
                 self.hello(id, link, cols, rows, cwd, env, request);
@@ -823,12 +1008,12 @@ impl Server {
         request: Request,
     ) {
         let reply = |message: String, code: i32| {
-            let _ = link.send(S2C::Exit { message, code });
+            link.send_exit(message, code);
         };
         let caps = Caps::detect(&env);
         let attaching =
             matches!(request, Request::New { detached: false, .. } | Request::Attach { .. } | Request::Restore);
-        let gnome = if attaching { gnome_takes_alt_space(&env) } else { None };
+        let gnome_env = if attaching { Some(env.clone()) } else { None };
         match request {
             Request::List => {
                 let mut out = String::new();
@@ -959,12 +1144,10 @@ impl Server {
                     Err(e) => reply(format!("nerdmux: {e}"), 1),
                 }
             }
-            Request::Capture { target, pane, lines } => {
-                match self.resolve_pane(target.as_deref(), pane) {
-                    Ok(id) => reply(self.panes[&id].capture(lines.map(|n| n as usize)), 0),
-                    Err(e) => reply(format!("nerdmux: {e}"), 1),
-                }
-            }
+            Request::Capture { target, pane, lines } => match self.resolve_pane(target.as_deref(), pane) {
+                Ok(id) => reply(self.panes[&id].capture(lines.map(|n| n as usize)), 0),
+                Err(e) => reply(format!("nerdmux: {e}"), 1),
+            },
             Request::Panes { target } => {
                 let sid = match &target {
                     Some(t) => match self.find_session(t) {
@@ -976,7 +1159,7 @@ impl Server {
                 reply(self.pane_table(sid), 0);
             }
             Request::Run { target, pane, name, timeout, command } => {
-                if let Err(e) = self.start_run(&link, target.as_deref(), pane, name, timeout, command, cwd) {
+                if let Err(e) = self.start_run(id, &link, target.as_deref(), pane, name, timeout, command, cwd) {
                     reply(format!("nerdmux: {e}"), RUN_FAILED);
                 }
             }
@@ -1018,21 +1201,13 @@ impl Server {
                 }
             }
         }
-        if let Some(taken) = gnome {
-            self.gnome_took_leader = taken;
-            self.pick_leader();
-            let text = match (taken, self.config.prefix_chosen) {
-                (true, false) => Some(format!(
-                    "GNOME keeps Alt+Space for its window menu, so the leader is {} here",
-                    keys::key_label(GNOME_LEADER)
-                )),
-                (true, true) if self.config.prefix == Key::alt(' ') => {
-                    Some("GNOME keeps Alt+Space for its window menu: free it, or set another prefix".to_string())
-                }
-                _ => None,
-            };
-            if let (Some(text), Some(c)) = (text, self.clients.get_mut(&id)) {
-                c.message = Some((text, Instant::now() + MESSAGE_TIME * 3));
+        if let Some(env) = gnome_env {
+            if self.clients.contains_key(&id) {
+                let tx = self.tx.clone();
+                let _ = thread::Builder::new().name("gnome-check".into()).spawn(move || {
+                    let taken = gnome_takes_alt_space(&env);
+                    let _ = tx.send(Event::GnomeCheck(id, taken));
+                });
             }
         }
     }
@@ -1096,6 +1271,7 @@ impl Server {
     #[allow(clippy::too_many_arguments)]
     fn start_run(
         &mut self,
+        client: ClientId,
         link: &Link,
         target: Option<&str>,
         pane: Option<u32>,
@@ -1104,14 +1280,16 @@ impl Server {
         command: Vec<String>,
         cwd: String,
     ) -> Result<(), String> {
-        let by_pane = pane.and_then(|p| {
-            self.sessions.iter().find(|s| s.windows.iter().any(|w| w.layout.contains(p))).map(|s| s.id)
-        });
+        if command.is_empty() {
+            return Err("empty command".into());
+        }
+        let by_pane = pane
+            .and_then(|p| self.sessions.iter().find(|s| s.windows.iter().any(|w| w.layout.contains(p))).map(|s| s.id));
         let sid = match target {
             Some(t) => self.find_session(t).ok_or_else(|| format!("no session named {t:?}"))?,
-            None => by_pane
-                .or_else(|| self.sessions.iter().max_by_key(|s| s.used).map(|s| s.id))
-                .ok_or("no sessions")?,
+            None => {
+                by_pane.or_else(|| self.sessions.iter().max_by_key(|s| s.used).map(|s| s.id)).ok_or("no sessions")?
+            }
         };
         let session = self.sessions.iter().find(|s| s.id == sid).ok_or("no such session")?;
         let (active, last) = (session.active, session.last);
@@ -1126,6 +1304,7 @@ impl Server {
         self.runs.insert(
             id,
             RunWait {
+                client,
                 link: link.clone(),
                 eof: false,
                 exited: false,
@@ -1225,7 +1404,10 @@ impl Server {
 
     fn drop_client(&mut self, cid: ClientId, message: String) {
         if let Some(c) = self.clients.remove(&cid) {
-            let _ = c.link.send(S2C::Exit { message, code: 0 });
+            c.link.send_exit(message, 0);
+            if let Some(&other) = self.clients.iter().find(|(_, cl)| cl.session == c.session).map(|(id, _)| id) {
+                self.adopt_client_size(other);
+            }
         }
         self.dirty = true;
     }
@@ -1358,7 +1540,8 @@ impl Server {
             scrollback: self.config.scrollback,
             socket: Some(&self.socket),
         };
-        let mut pane = Pane::spawn(id, opts, self.tx.clone()).map_err(|e| format!("cannot start {program}: {e}"))?;
+        let mut pane =
+            Pane::spawn(id, opts, self.pty_tx.clone()).map_err(|e| format!("cannot start {program}: {e}"))?;
         pane.last_focus = focus;
         self.panes.insert(id, pane);
         Ok(id)
@@ -2793,15 +2976,20 @@ impl Server {
     /// problem found in it.
     fn reload_config(&mut self) -> Option<String> {
         let had_mouse = self.config.mouse;
+        let had_extended = self.config.extended_keys;
         self.config = Config::load();
         self.pick_leader();
         let mouse = self.config.mouse;
+        let extended = self.config.extended_keys;
         let colors = self.terminal_colors();
         for c in self.clients.values_mut() {
             c.full_redraw = true;
             c.pending.extend_from_slice(&colors);
             if mouse != had_mouse {
                 c.pending.extend_from_slice(if mouse { MOUSE_ON } else { MOUSE_OFF });
+            }
+            if extended != had_extended && !c.plain {
+                c.pending.extend_from_slice(if extended { crate::client::KEYS_ON } else { crate::client::KEYS_OFF });
             }
         }
         let sids: Vec<SessionId> = self.sessions.iter().map(|s| s.id).collect();
@@ -2933,7 +3121,11 @@ impl Server {
                     match (&id, setting) {
                         (Some(RowId::Binding(_)), _) if step == 0 => panel.mode = Mode::Capture,
                         (_, Some(set)) => {
-                            let (now, _) = settings::current(set, &self.config);
+                            let theme = match panel.scope {
+                                settings::Scope::Shared => &panel.shared_theme,
+                                settings::Scope::Own => &self.config.theme,
+                            };
+                            let (now, _) = settings::current_in(set, &self.config, theme);
                             let value = match set.kind {
                                 Kind::Bool => Some(toml_edit::value(now != "on")),
                                 Kind::Choice(options) => {
@@ -3174,7 +3366,11 @@ pub fn serve(socket: &Path) -> anyhow::Result<()> {
     check_private_dir(socket)?;
 
     // One server per socket: hold an exclusive lock for our whole life.
-    let lock_path = socket.with_extension("lock");
+    // Append `.lock` rather than replacing the extension so `-S foo.lock`
+    // cannot collide with the socket itself.
+    let mut lock_os = socket.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(&lock_path)?;
     // A server that is shutting down may still hold it for a moment, so
     // retry briefly; if it stays taken, a healthy server is already running.
@@ -3188,7 +3384,15 @@ pub fn serve(socket: &Path) -> anyhow::Result<()> {
     }
 
     let _ = std::fs::remove_file(socket);
-    let listener = UnixListener::bind(socket)?;
+    // Restrict umask while binding so the socket is never world/group-accessible,
+    // even briefly in a shared directory such as `/tmp`.
+    // SAFETY: called before spawning any threads; restores previous umask immediately.
+    let listener = {
+        let prev = unsafe { libc::umask(0o077) };
+        let res = UnixListener::bind(socket);
+        unsafe { libc::umask(prev) };
+        res?
+    };
     let _ = std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600));
 
     // SAFETY: setting standard signal dispositions before any thread exists.
@@ -3218,8 +3422,21 @@ pub fn serve(socket: &Path) -> anyhow::Result<()> {
     // SIGTERM (a reboot, a logout) and SIGINT stop the server without
     // touching the snapshot, so the sessions are offered back next time.
     let terminating = Arc::new(AtomicBool::new(false));
-    for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
-        let _ = signal_hook::flag::register(signal, terminating.clone());
+    if let Ok(mut signals) =
+        signal_hook::iterator::Signals::new([signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT])
+    {
+        let term_flag = terminating.clone();
+        let wake_tx = tx.clone();
+        let _ = thread::Builder::new().name("signals".into()).spawn(move || {
+            if signals.forever().next().is_some() {
+                term_flag.store(true, Ordering::SeqCst);
+                let _ = wake_tx.try_send(Event::Wake);
+            }
+        });
+    } else {
+        for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+            let _ = signal_hook::flag::register(signal, terminating.clone());
+        }
     }
     let server = Server::new(socket.to_string_lossy().into_owned(), tx, terminating);
     server.run(rx);

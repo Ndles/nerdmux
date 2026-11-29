@@ -86,7 +86,7 @@ fn zsh(env: &mut Vec<(String, String)>, dir: &Path, sgr: &str, mark: &str) -> st
 
 /// fish runs `--init-command` after its configuration.
 fn fish(argv: &mut Vec<String>, sgr: &str, mark: &str) -> std::io::Result<()> {
-    argv.insert(1, format!("--init-command=function fish_prompt; printf '{sgr}{mark}\\e[0m '; end"));
+    argv.insert(1, format!("--init-command=function fish_prompt; printf -- '{sgr}{mark}\\e[0m '; end"));
     Ok(())
 }
 
@@ -94,7 +94,11 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
     if std::fs::read_to_string(path).is_ok_and(|old| old == text) {
         return Ok(());
     }
-    std::fs::write(path, text)
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.tmp", std::process::id()));
+    let tmp = std::path::PathBuf::from(tmp_os);
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)
 }
 
 #[cfg(test)]

@@ -187,6 +187,14 @@ impl Harness {
         let start = Instant::now();
         // SAFETY: signal 0 only asks whether the process exists.
         while unsafe { libc::kill(pid, 0) } == 0 {
+            // In containers/sandboxes without a reaping PID 1, an exited
+            // double-forked server lingers as a zombie (`Z`) even though it
+            // has already terminated.
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                if stat.rfind(')').and_then(|i| stat[i + 1..].split_whitespace().next()) == Some("Z") {
+                    break;
+                }
+            }
             assert!(start.elapsed() < TIMEOUT, "server did not exit");
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -1938,6 +1946,7 @@ fn send_types_into_a_pane_and_capture_reads_it_back() {
 #[test]
 fn send_without_enter_only_types() {
     let h = Harness::new();
+    wait_capture(&h, &["-t", "main"], |t| t.contains("$"));
     h.nerdmux(&["send", "-t", "main", "--", "echo typed-not-run"]);
     let got = wait_capture(&h, &["-t", "main"], |t| t.contains("echo typed-not-run"));
     assert_eq!(got.matches("typed-not-run").count(), 1, "{got}");
@@ -2007,4 +2016,3 @@ fn a_session_on_another_socket_is_untouched_by_these_commands() {
     wait_capture(&a, &["-t", "main"], |t| t.contains("only-2"));
     assert!(!b.stdout(&["capture", "-t", "main"]).contains("only-2"));
 }
-

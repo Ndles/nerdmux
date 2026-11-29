@@ -66,7 +66,8 @@ impl Key {
     }
 
     /// Canonical form used for binding lookups: shift is carried by the
-    /// character itself for printable keys, so it is dropped there.
+    /// character itself for printable keys, so it is dropped there (except
+    /// for space and digits, where Shift does not change the character).
     pub fn normalized(mut self) -> Self {
         match self.code {
             KeyCode::Char(c) => {
@@ -75,7 +76,9 @@ impl Key {
                 if self.mods & SHIFT != 0 && c.is_ascii_lowercase() {
                     self.code = KeyCode::Char(c.to_ascii_uppercase());
                 }
-                self.mods &= !SHIFT;
+                if c != ' ' && !c.is_ascii_digit() {
+                    self.mods &= !SHIFT;
+                }
             }
             KeyCode::BackTab => self.mods &= !SHIFT,
             _ => {}
@@ -206,7 +209,11 @@ pub enum S2C {
 pub fn write_msg<W: Write, T: Wire>(w: &mut W, msg: &T) -> io::Result<()> {
     let mut frame = vec![0u8; 4];
     msg.put(&mut frame);
-    let len = (frame.len() - 4) as u32;
+    let body_len = frame.len() - 4;
+    if body_len > MAX_FRAME as usize {
+        return Err(bad("frame too large"));
+    }
+    let len = body_len as u32;
     frame[..4].copy_from_slice(&len.to_le_bytes());
     w.write_all(&frame)?;
     w.flush()
@@ -704,13 +711,7 @@ mod tests {
                 reuse: true,
                 command: vec!["nerdfleet".into()],
             },
-            Request::Send {
-                target: Some("w:2".into()),
-                pane: None,
-                text: "ls\n".into(),
-                enter: true,
-                interrupt: true,
-            },
+            Request::Send { target: Some("w:2".into()), pane: None, text: "ls\n".into(), enter: true, interrupt: true },
             Request::Capture { target: None, pane: Some(4), lines: Some(200) },
             Request::Panes { target: Some("w".into()) },
             Request::Run {

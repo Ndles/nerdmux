@@ -114,29 +114,58 @@ impl SavedSession {
 
 // ===== pane text ============================================================
 
+/// Maximum bytes of captured text stored per pane in a snapshot.
+const MAX_PANE_BYTES: usize = 256 * 1024;
+
 /// The last `TEXT_LINES` lines of the pane's normal screen, up to but not
 /// including the cursor's line (the live prompt, which the new shell draws
 /// again). Wrapped rows are joined, so the text reflows at a new width.
 pub fn pane_text<T>(term: &Term<T>) -> String {
     let grid = term.grid();
+    let cols = grid.columns();
+    if cols == 0 {
+        return String::new();
+    }
     let cursor = grid.cursor.point.line.0;
     let top = (cursor - TEXT_LINES as i32).max(grid.topmost_line().0);
+    if top >= cursor {
+        return String::new();
+    }
+
+    let row_has_text = |y: i32| {
+        let row = &grid[Line(y)];
+        (0..cols).any(|x| {
+            let c = &row[Column(x)];
+            !c.flags.contains(Flags::WIDE_CHAR_SPACER) && c.c != ' ' && !c.c.is_control()
+        })
+    };
+    let row_wrapped = |y: i32| grid[Line(y)][Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+
+    // Find the first and last non-empty rows before emitting SGR so stripped
+    // leading colored blank lines cannot leak SGR state into the first kept row.
+    let mut last = cursor;
+    while last > top && !row_wrapped(last - 1) && !row_has_text(last - 1) {
+        last -= 1;
+    }
+    let Some(first) = (top..last).find(|&y| row_has_text(y)) else {
+        return String::new();
+    };
+
     let mut out = String::new();
     let mut style: Option<String> = None;
-    let mut lines = Vec::new();
-    for y in top..cursor {
+    for y in first..last {
         let row = &grid[Line(y)];
-        let wrapped = row[Column(grid.columns() - 1)].flags.contains(Flags::WRAPLINE);
+        let wrapped = row_wrapped(y);
         // Trailing blanks in the default style are not worth keeping.
-        let end = (0..grid.columns())
+        let end = (0..cols)
             .rev()
             .find(|x| {
                 let c = &row[Column(*x)];
                 c.c != ' ' || status::sgr(c) != "0"
             })
             .map_or(0, |x| x + 1);
+        let width = if wrapped { cols } else { end };
         let mut line = String::new();
-        let width = if wrapped { grid.columns() } else { end };
         for x in 0..width {
             let cell: &Cell = &row[Column(x)];
             if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
@@ -152,41 +181,18 @@ pub fn pane_text<T>(term: &Term<T>) -> String {
                 line.extend(extra.iter().filter(|c| !c.is_control()));
             }
         }
-        lines.push((line, wrapped));
-    }
-    // Leading and trailing empty lines carry nothing.
-    while lines.last().is_some_and(|(l, w)| !w && plain(l).is_empty()) {
-        lines.pop();
-    }
-    let first = lines.iter().position(|(l, _)| !plain(l).is_empty()).unwrap_or(lines.len());
-    for (line, wrapped) in &lines[first..] {
-        out.push_str(line);
         if !wrapped {
-            out.push_str("\r\n");
+            line.push_str("\r\n");
         }
+        if out.len() + line.len() > MAX_PANE_BYTES {
+            break;
+        }
+        out.push_str(&line);
     }
     if style.is_some() {
         out.push_str("\x1b[0m");
     }
     out
-}
-
-/// `line` without its escape sequences.
-fn plain(line: &str) -> String {
-    let mut out = String::new();
-    let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            for c in chars.by_ref() {
-                if c == 'm' {
-                    break;
-                }
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out.trim_end().to_string()
 }
 
 // ===== programs =============================================================
@@ -228,23 +234,63 @@ const SAFE: &[&str] = &[
     "journalctl",
 ];
 
+/// Flags that cause editors or pagers to execute arbitrary commands on startup.
+const EXEC_FLAGS: &[&str] = &[
+    "-c",
+    "--cmd",
+    "-S",
+    "-e",
+    "--eval",
+    "--execute",
+    "-f",
+    "--funcall",
+    "--load",
+    "--script",
+    "--batch",
+    "-P",
+    "--pager",
+    "-u",
+];
+
 /// Whether `command` may run again on restore, given the user's extra
-/// programs. Only the program's name counts, never its path.
+/// programs. Only the program's name counts, never its path, and commands
+/// carrying control characters or arbitrary-command flags are left for the
+/// user to review at the prompt.
 pub fn safe_to_rerun(command: &[String], extra: &[String]) -> bool {
     let Some(program) = command.first() else { return false };
     let name = program.rsplit('/').next().unwrap_or(program);
-    SAFE.contains(&name) || extra.iter().any(|e| e == name)
+    if !(SAFE.contains(&name) || extra.iter().any(|e| e == name)) {
+        return false;
+    }
+    if command.iter().any(|a| a.chars().any(|c| c.is_control())) {
+        return false;
+    }
+    for arg in &command[1..] {
+        if arg == "--" {
+            break;
+        }
+        if EXEC_FLAGS.iter().any(|f| arg == f || arg.starts_with(&format!("{f}="))) {
+            return false;
+        }
+        if arg.starts_with('+') && matches!(name, "vim" | "nvim" | "vi" | "view" | "less") {
+            return false;
+        }
+    }
+    true
 }
 
 /// `args` as a command line a POSIX shell reads back as the same words.
+/// Control characters are stripped so typing the line into a PTY can never
+/// submit a premature Enter or send control signals.
 pub fn shell_words(args: &[String]) -> String {
     args.iter()
-        .map(|a| {
+        .map(|raw| {
+            let a: String = raw.chars().filter(|c| !c.is_control()).collect();
             let safe = !a.is_empty()
                 && a.chars().all(|c| c.is_ascii_alphanumeric() || "_-./=:@%+,~".contains(c))
                 && !a.starts_with('~');
             if safe {
-                a.clone()
+                a
             } else {
                 format!("'{}'", a.replace('\'', r"'\''"))
             }
@@ -283,7 +329,9 @@ pub fn save(path: &Path, snap: &Snapshot) -> std::io::Result<()> {
     let text = toml_edit::ser::to_string_pretty(snap).map_err(std::io::Error::other)?;
     let dir = path.parent().ok_or_else(|| std::io::Error::other("no directory"))?;
     fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    let tmp = path.with_extension("tmp");
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp_os);
     {
         let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
         f.write_all(text.as_bytes())?;
@@ -363,12 +411,21 @@ mod tests {
         assert!(!safe_to_rerun(&words("python3 app.py"), &[]));
         assert!(safe_to_rerun(&words("k8s-tool x"), &["k8s-tool".into()]));
         assert!(!safe_to_rerun(&[], &[]));
+        // Arbitrary-command flags are not auto-run.
+        assert!(!safe_to_rerun(&words("nvim -c !id app.py"), &[]));
+        assert!(!safe_to_rerun(&words("vim +!id app.py"), &[]));
+        assert!(!safe_to_rerun(&words("emacs --eval (shell-command)"), &[]));
+        assert!(!safe_to_rerun(&["nvim".into(), "a\rb".into()], &[]));
     }
 
     #[test]
     fn quotes_what_the_shell_would_split() {
         let args: Vec<String> = ["nvim", "my file.txt", "it's", "a/b-c.rs", "$HOME", ""].map(String::from).to_vec();
         assert_eq!(shell_words(&args), r"nvim 'my file.txt' 'it'\''s' a/b-c.rs '$HOME' ''");
+        // Control characters are stripped so restored lines cannot inject Enter.
+        let nasty: Vec<String> = ["echo", "a\rrm -rf /\n"].map(String::from).to_vec();
+        let out = shell_words(&nasty);
+        assert!(!out.contains('\r') && !out.contains('\n'), "{out:?}");
     }
 
     #[test]
