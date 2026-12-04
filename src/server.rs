@@ -302,6 +302,9 @@ pub struct Server {
     pty_queue: Arc<Mutex<VecDeque<PaneEvent>>>,
     /// Prevents piling up background CWD/git poll threads if a mount stalls.
     poll_busy: Arc<AtomicBool>,
+    /// Number of client writer threads still running, waited on briefly at
+    /// shutdown so queued `S2C::Exit` replies flush before `process::exit`.
+    writers: Arc<AtomicUsize>,
     socket: String,
     next_id: u32,
     clock: u64,
@@ -482,6 +485,7 @@ impl Server {
             pty_tx,
             pty_queue,
             poll_busy: Arc::new(AtomicBool::new(false)),
+            writers: Arc::new(AtomicUsize::new(0)),
             socket,
             next_id: 1,
             clock: 1,
@@ -581,9 +585,17 @@ impl Server {
         for (_, c) in std::mem::take(&mut self.clients) {
             c.link.send_exit(message.clone(), 0);
         }
+        for (pid, run) in std::mem::take(&mut self.runs) {
+            let msg = format!("nerdmux: pane {pid} was closed before its program ended");
+            run.link.send_exit(msg, RUN_FAILED);
+        }
+        self.conns.clear();
         self.panes.clear();
-        // Give writer threads a moment to deliver the goodbye.
-        thread::sleep(Duration::from_millis(80));
+        // Wait for writer threads to deliver queued goodbyes before exiting.
+        let flush_until = Instant::now() + Duration::from_millis(500);
+        while self.writers.load(Ordering::SeqCst) > 0 && Instant::now() < flush_until {
+            thread::sleep(Duration::from_millis(5));
+        }
         self.snapshot_end();
     }
 
@@ -923,7 +935,16 @@ impl Server {
         let exit = Arc::new(Mutex::new(None));
         let written = queued.clone();
         let pending_exit = exit.clone();
+        let writers = self.writers.clone();
+        writers.fetch_add(1, Ordering::SeqCst);
+        struct WriterGuard(Arc<AtomicUsize>);
+        impl Drop for WriterGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
         let writer = thread::Builder::new().name(format!("client-{id}-write")).spawn(move || {
+            let _guard = WriterGuard(writers);
             let mut sent_exit = false;
             for msg in rx {
                 let last = matches!(msg, S2C::Exit { .. });
@@ -954,6 +975,7 @@ impl Server {
                 self.conns.insert(id, Link { tx, queued, exit });
             }
             Err(_) => {
+                self.writers.fetch_sub(1, Ordering::SeqCst);
                 // Unblock the already-spawned reader thread immediately.
                 let _ = self.tx.try_send(Event::ClientGone(id));
             }
