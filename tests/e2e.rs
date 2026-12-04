@@ -2045,14 +2045,25 @@ fn save_and_kill_server_save_restore_cleanly() {
     c.wait_text("saved-marker");
 }
 
+/// Modern interactive shell for shell-integration tests: `/bin/zsh` on macOS
+/// (macOS `/bin/bash` is 3.2 from 2007, lacking `PS0` and bracketed paste),
+/// `/bin/bash` on Linux.
+fn interactive_shell() -> Option<&'static str> {
+    let shell = if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/bash" };
+    std::path::Path::new(shell).exists().then_some(shell)
+}
+
+fn attach_mark(h: &Harness, cols: u16, rows: u16) -> Client {
+    let mut c = h.connect(cols, rows, Request::Attach { target: Some("main".into()), create: false });
+    c.wait_for("the nerdmux prompt", |s| s.iter().any(|l| l.trim_start().starts_with('∷')));
+    c
+}
+
 #[test]
 fn restored_panes_keep_individual_command_history() {
-    if !std::path::Path::new("/bin/bash").exists() {
-        return;
-    }
-    let h = Harness::start("prompt = false\n", "/bin/bash");
-    let mut c = h.attach(100, 24);
-    c.wait_text("$");
+    let Some(shell) = interactive_shell() else { return };
+    let h = Harness::start("prompt = true\n", shell);
+    let mut c = attach_mark(&h, 100, 24);
 
     // Run a unique command in the left pane.
     c.run("echo alpha-pane-cmd");
@@ -2060,7 +2071,7 @@ fn restored_panes_keep_individual_command_history() {
 
     // Split right and run a different unique command in the right pane.
     c.key(Key::new(KeyCode::Enter, ALT));
-    c.wait_for("second pane prompt", |s| s.iter().filter(|l| l.contains("$")).count() >= 2);
+    c.wait_for("second pane prompt", |s| s.iter().filter(|l| l.contains('∷')).count() >= 2);
     c.run("echo beta-pane-cmd");
     c.wait_text("beta-pane-cmd");
 
@@ -2078,13 +2089,13 @@ fn restored_panes_keep_individual_command_history() {
     c.code(KeyCode::Enter);
     c.wait_gone("Restore sessions?");
     c.wait_text("beta-pane-cmd");
-    // Give the freshly spawned bash shells a moment to finish rcfile + history load.
+    // Give the freshly spawned shells a moment to finish rcfile + history load.
     c.pump(Duration::from_millis(400));
 
     // Active pane is the right pane: pressing Up must recall beta-pane-cmd.
     c.code(KeyCode::Up);
     c.wait_for("right pane recalls its own command", |s| {
-        s.iter().any(|l| l.contains("echo beta-pane-cmd") && l.contains('$'))
+        s.iter().any(|l| l.contains("echo beta-pane-cmd") && l.contains('∷'))
     });
 
     // Move focus to the left pane: pressing Up must recall alpha-pane-cmd.
@@ -2092,21 +2103,18 @@ fn restored_panes_keep_individual_command_history() {
     c.pump(Duration::from_millis(100));
     c.code(KeyCode::Up);
     c.wait_for("left pane recalls its own command", |s| {
-        s.iter().any(|l| l.contains("echo alpha-pane-cmd") && l.contains('$'))
+        s.iter().any(|l| l.contains("echo alpha-pane-cmd") && l.contains('∷'))
     });
 }
 
 #[test]
 fn restored_windows_keep_history_after_empty_restore_reboot_and_other_server() {
-    if !std::path::Path::new("/bin/bash").exists() {
-        return;
-    }
+    let Some(shell) = interactive_shell() else { return };
     // 1. Start with 2 windows and NO commands run yet, then save & restore.
     //    Closing the placeholder session while history dir is empty must NOT
     //    delete the history dir out from under the restored panes.
-    let h = Harness::start("prompt = false\n", "/bin/bash");
-    let mut c = h.attach(100, 24);
-    c.wait_text("$");
+    let h = Harness::start("prompt = true\n", shell);
+    let mut c = attach_mark(&h, 100, 24);
     c.key(Key::alt(' '));
     c.key(Key::ch('t'));
     c.wait_for("2 windows", |s| s.last().unwrap().contains("2 "));
@@ -2175,7 +2183,7 @@ fn restored_windows_keep_history_after_empty_restore_reboot_and_other_server() {
     // Active window is window 1 -> Up must recall win1-unique-hist.
     c.code(KeyCode::Up);
     c.wait_for("window 1 recalls win1-unique-hist", |s| {
-        s.iter().any(|l| l.contains("echo win1-unique-hist") && l.contains('$'))
+        s.iter().any(|l| l.contains("echo win1-unique-hist") && l.contains('∷'))
     });
 
     // Switch to window 2 -> Up must recall win2-unique-hist (NOT win1!).
@@ -2184,18 +2192,15 @@ fn restored_windows_keep_history_after_empty_restore_reboot_and_other_server() {
     c.pump(Duration::from_millis(150));
     c.code(KeyCode::Up);
     c.wait_for("window 2 recalls win2-unique-hist", |s| {
-        s.iter().any(|l| l.contains("echo win2-unique-hist") && l.contains('$'))
+        s.iter().any(|l| l.contains("echo win2-unique-hist") && l.contains('∷'))
     });
 }
 
 #[test]
 fn shift_enter_inserts_newline_in_bash_without_submitting() {
-    if !std::path::Path::new("/bin/bash").exists() {
-        return;
-    }
-    let h = Harness::start("prompt = false\n", "/bin/bash");
-    let mut c = h.attach(80, 24);
-    c.wait_text("$");
+    let Some(shell) = interactive_shell() else { return };
+    let h = Harness::start("prompt = true\n", shell);
+    let mut c = attach_mark(&h, 80, 24);
     let type_str = |c: &mut Client, s: &str| {
         for ch in s.chars() {
             c.key(Key::ch(ch));
@@ -2306,12 +2311,9 @@ fn split_cli_and_declarative_layouts_work() {
 
 #[test]
 fn copy_last_output_captures_osc133_command_output() {
-    if !std::path::Path::new("/bin/bash").exists() {
-        return;
-    }
-    let h = Harness::start("prompt = false\n", "/bin/bash");
-    let mut c = h.attach(80, 24);
-    c.wait_text("$");
+    let Some(shell) = interactive_shell() else { return };
+    let h = Harness::start("prompt = true\n", shell);
+    let mut c = attach_mark(&h, 80, 24);
     c.run("echo yank-me-output");
     c.wait_text("yank-me-output");
     c.pump(Duration::from_millis(150));

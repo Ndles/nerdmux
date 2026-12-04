@@ -213,6 +213,8 @@ fn zsh(env: &mut Vec<(String, String)>, opts: &WrapOpts<'_>) -> std::io::Result<
                [[ -d \"${{NERDMUX_HISTFILE:h}}\" ]] || mkdir -p -m 700 \"${{NERDMUX_HISTFILE:h}}\" 2>/dev/null\n\
                unsetopt SHARE_HISTORY 2>/dev/null\n\
                setopt INC_APPEND_HISTORY 2>/dev/null\n\
+               (( ${{HISTSIZE:-0}} < 1000 )) && HISTSIZE=10000\n\
+               (( ${{SAVEHIST:-0}} < 1000 )) && SAVEHIST=10000\n\
                if [[ ${{NERDMUX_HISTMODE:-layered}} == isolated ]]; then\n\
                  fc -p \"$NERDMUX_HISTFILE\" \"${{HISTSIZE:-10000}}\" \"${{SAVEHIST:-10000}}\"\n\
                else\n\
