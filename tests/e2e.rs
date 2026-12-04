@@ -1050,7 +1050,8 @@ fn sets_the_terminal_title() {
     let h = Harness::new();
     let mut c = h.attach(80, 24);
     // The shell's own title is ignored: shells set one at every prompt.
-    c.run("printf '\\033]2;shell-title\\007'");
+    c.run("printf '\\033]2;shell-title\\007'; echo title-step-1");
+    c.wait_text("title-step-1");
     // A program's counts while it is in the foreground.
     c.run("sh -c \"printf '\\033]2;custom-title\\007'; sleep 1\"");
     let deadline = Instant::now() + TIMEOUT;
