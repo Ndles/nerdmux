@@ -2150,8 +2150,8 @@ fn restored_windows_keep_history_after_empty_restore_reboot_and_other_server() {
     c.pump(Duration::from_millis(150));
     c.run("echo win1-unique-hist");
     c.wait_text("win1-unique-hist");
-    // Wait for the live snapshot to save.
-    std::thread::sleep(Duration::from_millis(600));
+    // Wait until the live snapshot actually contains both panes' text.
+    h.wait_snapshot(&["win1-unique-hist", "win2-unique-hist"]);
 
     // 3. A second server on another socket sharing XDG_STATE_HOME must not
     //    prune our server's history files when starting or exiting cleanly.
