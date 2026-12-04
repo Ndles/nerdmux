@@ -44,7 +44,7 @@ pub fn group_children(pgid: i32, parent: i32) -> usize {
         .count()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn cmdline(_pid: i32) -> Option<Vec<String>> {
     None
 }
@@ -52,6 +52,54 @@ pub fn cmdline(_pid: i32) -> Option<Vec<String>> {
 #[cfg(not(target_os = "linux"))]
 pub fn group_children(_pgid: i32, _parent: i32) -> usize {
     0
+}
+
+/// The arguments `pid` was started with, program first, via `KERN_PROCARGS2`.
+#[cfg(target_os = "macos")]
+pub fn cmdline(pid: i32) -> Option<Vec<String>> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut size: libc::size_t = 0;
+    // SAFETY: querying the required buffer size with a null output pointer.
+    if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, std::ptr::null_mut(), &mut size, std::ptr::null_mut(), 0) } != 0
+        || size < 4
+    {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    // SAFETY: `buf` has `size` writable bytes.
+    if unsafe {
+        libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr() as *mut libc::c_void, &mut size, std::ptr::null_mut(), 0)
+    } != 0
+        || size < 4
+    {
+        return None;
+    }
+    buf.truncate(size);
+    let argc = i32::from_ne_bytes(buf[..4].try_into().ok()?);
+    if argc <= 0 {
+        return None;
+    }
+    // Layout: [argc: i32][exec_path\0][\0 padding...][argv[0]\0][argv[1]\0]...
+    let mut i = 4;
+    while i < buf.len() && buf[i] != 0 {
+        i += 1;
+    }
+    while i < buf.len() && buf[i] == 0 {
+        i += 1;
+    }
+    let mut args = Vec::with_capacity(argc as usize);
+    for _ in 0..argc {
+        if i >= buf.len() {
+            break;
+        }
+        let start = i;
+        while i < buf.len() && buf[i] != 0 {
+            i += 1;
+        }
+        args.push(String::from_utf8_lossy(&buf[start..i]).into_owned());
+        i += 1;
+    }
+    (!args.is_empty()).then_some(args)
 }
 
 #[cfg(target_os = "macos")]

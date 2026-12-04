@@ -19,6 +19,113 @@ pub enum Overlay {
     Arrange,
     Settings(Box<crate::settings::Panel>),
     Restore(RestorePicker),
+    /// Floating interactive terminal pane (scratchpad or one-off command).
+    Popup {
+        pane: PaneId,
+        title: String,
+        keep_alive: bool,
+    },
+    /// Quick-select overlay highlighting visible URLs, paths, IPs and git hashes.
+    Hints(HintsOverlay),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuickHint {
+    pub key: String,
+    pub text: String,
+    pub x: u16,
+    pub y: u16,
+}
+
+#[derive(Clone, Debug)]
+pub struct HintsOverlay {
+    pub items: Vec<QuickHint>,
+    pub typed: String,
+}
+
+const HINT_KEYS: &[u8] = b"asdfghjklqwertyuiopzxcvbnm";
+
+/// Extract visible URLs, file paths, git hashes and IPv4 addresses from screen rows.
+/// Each row tuple is `(origin_x, screen_y, text)`.
+pub fn scan_quick_hints(rows: &[(u16, u16, String)]) -> Vec<QuickHint> {
+    let mut raw: Vec<(String, u16, u16)> = Vec::new();
+    for (ox, y, line) in rows {
+        let mut idx = 0usize;
+        let mut col = 0u16;
+        let bytes = line.as_bytes();
+        while idx < bytes.len() {
+            let rest = &line[idx..];
+            let ch = rest.chars().next().unwrap();
+            if ch.is_whitespace() {
+                idx += ch.len_utf8();
+                col = col.saturating_add(1);
+                continue;
+            }
+            let start_idx = idx;
+            let start_col = col;
+            while idx < bytes.len() {
+                let c = line[idx..].chars().next().unwrap();
+                if c.is_whitespace() {
+                    break;
+                }
+                idx += c.len_utf8();
+                col = col.saturating_add(unicode_width::UnicodeWidthChar::width(c).unwrap_or(1) as u16);
+            }
+            let token = &line[start_idx..idx];
+            if let Some((clean, offset)) = classify_hint(token) {
+                raw.push((clean, ox.saturating_add(start_col).saturating_add(offset), *y));
+            }
+        }
+    }
+    let two_char = raw.len() > HINT_KEYS.len();
+    raw.into_iter()
+        .take(if two_char { HINT_KEYS.len() * HINT_KEYS.len() } else { HINT_KEYS.len() })
+        .enumerate()
+        .map(|(i, (text, x, y))| {
+            let key = if two_char {
+                let a = HINT_KEYS[i / HINT_KEYS.len()] as char;
+                let b = HINT_KEYS[i % HINT_KEYS.len()] as char;
+                format!("{a}{b}")
+            } else {
+                (HINT_KEYS[i] as char).to_string()
+            };
+            QuickHint { key, text, x, y }
+        })
+        .collect()
+}
+
+fn classify_hint(raw: &str) -> Option<(String, u16)> {
+    let leading = raw.bytes().take_while(|b| matches!(b, b'(' | b'[' | b'{' | b'<' | b'"' | b'\'' | b'`')).count();
+    let trimmed = raw[leading..].trim_end_matches([')', ']', '}', '>', '"', '\'', '`', ',', ';', '.', '!', '?']);
+    if trimmed.len() < 4 {
+        return None;
+    }
+    let is_url = (trimmed.starts_with("https://") || trimmed.starts_with("http://")) && trimmed.len() > 10;
+    let is_path = (trimmed.starts_with("~/")
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || (trimmed.starts_with('/') && trimmed.len() > 2 && trimmed[1..].contains('/'))
+        || (trimmed.contains('/')
+            && !trimmed.starts_with("//")
+            && trimmed.chars().all(|c| c.is_ascii_alphanumeric() || "/._-:@~+".contains(c))
+            && trimmed.split('/').count() >= 2
+            && trimmed.split('/').all(|p| !p.is_empty())))
+        && !is_url;
+    let is_sha = (7..=40).contains(&trimmed.len())
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        && trimmed.bytes().any(|b| b.is_ascii_digit())
+        && trimmed.bytes().any(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F'));
+    let is_ipv4 = {
+        let host = trimmed.split(':').next().unwrap_or("");
+        let mut parts = host.split('.');
+        let ok = (0..4).all(|_| parts.next().is_some_and(|p| !p.is_empty() && p.parse::<u8>().is_ok()));
+        ok && parts.next().is_none()
+    };
+    if is_url || is_path || is_sha || is_ipv4 {
+        Some((trimmed.to_string(), leading as u16))
+    } else {
+        None
+    }
 }
 
 /// The sessions saved before a crash or reboot, to tick and bring back.
@@ -47,6 +154,7 @@ pub enum Target {
     Session(SessionId),
     Window(SessionId, WindowId),
     Pane(SessionId, WindowId, PaneId),
+    JoinPane(SessionId, WindowId),
     Action(Action),
 }
 

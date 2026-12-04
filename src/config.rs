@@ -15,6 +15,27 @@ pub enum StatusPos {
     Off,
 }
 
+/// How shell command history behaves in panes:
+/// - `Layered`: global history loaded first, pane's own history on top (so `↑` recalls this pane's commands first)
+/// - `Isolated`: each pane keeps only its own command history
+/// - `Off`: leave shell history alone
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaneHistory {
+    Layered,
+    Isolated,
+    Off,
+}
+
+impl PaneHistory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PaneHistory::Layered => "layered",
+            PaneHistory::Isolated => "isolated",
+            PaneHistory::Off => "off",
+        }
+    }
+}
+
 /// Colors. The default look is a warm charcoal screen with amber as the
 /// one strong color and muted, earthy tones for everything else.
 #[derive(Clone, Debug, PartialEq)]
@@ -134,6 +155,10 @@ pub struct Config {
     pub inherit_cwd: bool,
     pub dim_inactive: bool,
     pub set_title: bool,
+    /// Load lightweight shell integration (per-pane history, OSC 133 prompt marks, OSC 7 cwd).
+    pub shell_integration: bool,
+    /// Per-pane shell command history mode.
+    pub pane_history: PaneHistory,
     /// Give new shells the nerdmux prompt, after their own startup files.
     pub prompt: bool,
     /// What that prompt shows.
@@ -170,6 +195,8 @@ impl Default for Config {
             inherit_cwd: true,
             dim_inactive: false,
             set_title: true,
+            shell_integration: true,
+            pane_history: PaneHistory::Layered,
             prompt: true,
             prompt_mark: crate::prompt::MARK.to_string(),
             extended_keys: true,
@@ -200,6 +227,8 @@ struct Raw {
     inherit_cwd: Option<bool>,
     dim_inactive: Option<bool>,
     set_title: Option<bool>,
+    shell_integration: Option<bool>,
+    pane_history: Option<String>,
     prompt: Option<bool>,
     prompt_mark: Option<String>,
     extended_keys: Option<bool>,
@@ -249,6 +278,12 @@ pub const BUILTIN_THEMES: &[(&str, &str)] = &[("synthwave", include_str!("../the
 pub fn themes_dir() -> PathBuf {
     let path = config_path();
     path.parent().unwrap_or(Path::new(".")).join("themes")
+}
+
+/// Where declarative workspace layouts live: `layouts/` next to the config file.
+pub fn layouts_dir() -> PathBuf {
+    let path = config_path();
+    path.parent().unwrap_or(Path::new(".")).join("layouts")
 }
 
 /// The text of the theme called `name`: `<dir>/<name>.toml` first, then the
@@ -460,6 +495,17 @@ impl Config {
         if let Some(b) = raw.set_title {
             c.set_title = b;
         }
+        if let Some(b) = raw.shell_integration {
+            c.shell_integration = b;
+        }
+        if let Some(h) = raw.pane_history {
+            match h.to_ascii_lowercase().as_str() {
+                "layered" => c.pane_history = PaneHistory::Layered,
+                "isolated" => c.pane_history = PaneHistory::Isolated,
+                "off" | "none" | "false" => c.pane_history = PaneHistory::Off,
+                _ => c.warnings.push(format!("config: pane_history must be layered, isolated or off, not {h:?}")),
+            }
+        }
         if let Some(b) = raw.prompt {
             c.prompt = b;
         }
@@ -618,6 +664,8 @@ repeat_time_ms = 700         # window in which resize keys repeat without the pr
 inherit_cwd = true           # new panes start in the directory of the current pane
 dim_inactive = false         # fade the text of panes that do not have the focus
 set_title = true             # show "session › program" as the terminal's title
+shell_integration = true     # load shell hooks (per-pane history, OSC 133 prompt marks, OSC 7 cwd)
+pane_history = "layered"     # "layered" (global + pane on top), "isolated" (pane only), or "off"
 prompt = true                # give new shells (bash, zsh, fish) the nerdmux prompt; false keeps your own
 prompt_mark = "∷"            # what that prompt shows, in the accent color
 restore = true               # after a crash or reboot, offer to bring the sessions back

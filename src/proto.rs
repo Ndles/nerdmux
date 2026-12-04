@@ -8,7 +8,7 @@
 
 use std::io::{self, Read, Write};
 
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 const MAX_FRAME: u32 = 64 * 1024 * 1024;
 
 pub const SHIFT: u8 = 1;
@@ -186,6 +186,35 @@ pub enum Request {
         name: Option<String>,
         timeout: Option<u32>,
         command: Vec<String>,
+    },
+    /// Immediately save all live sessions as restorable.
+    Save,
+    /// Save all live sessions as restorable, then end the server cleanly.
+    KillServerSave,
+    /// Open a floating popup pane (or toggle the session's scratchpad when `command` is empty).
+    Popup {
+        target: Option<String>,
+        pane: Option<u32>,
+        title: Option<String>,
+        command: Vec<String>,
+    },
+    /// Split a pane (axis: 0 = auto, 1 = right, 2 = down) and print the new pane ID.
+    Split {
+        target: Option<String>,
+        pane: Option<u32>,
+        axis: u8,
+        command: Vec<String>,
+    },
+    /// Save a session's layout as a reusable template in `layouts/<name>.toml`.
+    SaveLayout {
+        target: Option<String>,
+        pane: Option<u32>,
+        name: String,
+    },
+    /// Start (or attach to) a declarative workspace from `layouts/<name>.toml`.
+    Up {
+        name: String,
+        detached: bool,
     },
 }
 
@@ -558,6 +587,33 @@ impl Wire for Request {
                 timeout.put(out);
                 command.put(out);
             }
+            Request::Save => out.push(13),
+            Request::KillServerSave => out.push(14),
+            Request::Popup { target, pane, title, command } => {
+                out.push(15);
+                target.put(out);
+                pane.put(out);
+                title.put(out);
+                command.put(out);
+            }
+            Request::Split { target, pane, axis, command } => {
+                out.push(16);
+                target.put(out);
+                pane.put(out);
+                axis.put(out);
+                command.put(out);
+            }
+            Request::SaveLayout { target, pane, name } => {
+                out.push(17);
+                target.put(out);
+                pane.put(out);
+                name.put(out);
+            }
+            Request::Up { name, detached } => {
+                out.push(18);
+                name.put(out);
+                detached.put(out);
+            }
         }
     }
     fn get(input: &mut &[u8]) -> io::Result<Self> {
@@ -593,6 +649,22 @@ impl Wire for Request {
                 timeout: Wire::get(input)?,
                 command: Wire::get(input)?,
             },
+            13 => Request::Save,
+            14 => Request::KillServerSave,
+            15 => Request::Popup {
+                target: Wire::get(input)?,
+                pane: Wire::get(input)?,
+                title: Wire::get(input)?,
+                command: Wire::get(input)?,
+            },
+            16 => Request::Split {
+                target: Wire::get(input)?,
+                pane: Wire::get(input)?,
+                axis: Wire::get(input)?,
+                command: Wire::get(input)?,
+            },
+            17 => Request::SaveLayout { target: Wire::get(input)?, pane: Wire::get(input)?, name: Wire::get(input)? },
+            18 => Request::Up { name: Wire::get(input)?, detached: Wire::get(input)? },
             _ => return Err(bad("unknown request")),
         })
     }
@@ -721,6 +793,22 @@ mod tests {
                 timeout: Some(30),
                 command: vec!["make".into(), "test".into()],
             },
+            Request::Save,
+            Request::KillServerSave,
+            Request::Popup {
+                target: Some("w".into()),
+                pane: Some(2),
+                title: Some("git".into()),
+                command: vec!["lazygit".into()],
+            },
+            Request::Split {
+                target: Some("w".into()),
+                pane: None,
+                axis: 1,
+                command: vec!["cargo".into(), "watch".into()],
+            },
+            Request::SaveLayout { target: Some("w".into()), pane: None, name: "dev".into() },
+            Request::Up { name: "dev".into(), detached: false },
         ] {
             let msg = C2S::Hello { version: 1, cols: 1, rows: 1, cwd: String::new(), env: Vec::new(), request };
             assert_eq!(format!("{:?}", round_trip(msg.clone())), format!("{msg:?}"));

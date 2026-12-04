@@ -81,6 +81,9 @@ pub struct SavedPane {
     /// The pane's last lines, with their colors as escape sequences.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
+    /// Stable identifier for this pane's persistent shell command history file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_id: Option<String>,
 }
 
 impl SavedNode {
@@ -93,6 +96,23 @@ impl SavedNode {
                 v
             }
         }
+    }
+}
+
+impl Snapshot {
+    /// All pane history IDs referenced by this snapshot.
+    pub fn history_ids(&self) -> std::collections::HashSet<String> {
+        let mut ids = std::collections::HashSet::new();
+        for s in &self.sessions {
+            for w in &s.windows {
+                for p in w.layout.panes() {
+                    if let Some(id) = &p.history_id {
+                        ids.insert(id.clone());
+                    }
+                }
+            }
+        }
+        ids
     }
 }
 
@@ -310,17 +330,87 @@ pub fn dir() -> Option<PathBuf> {
     Some(state.join("nerdmux"))
 }
 
-/// The snapshot files of the server at `socket`: the live one and the
-/// restorable one. Named after the whole socket path, so servers on
-/// different sockets keep their own.
-pub fn paths(socket: &str) -> Option<(PathBuf, PathBuf)> {
-    let key: String = socket
+fn socket_key(socket: &str) -> String {
+    socket
         .trim_start_matches('/')
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
-        .collect();
+        .collect()
+}
+
+/// Where per-pane shell command history files live for `socket`:
+/// `$XDG_STATE_HOME/nerdmux/<socket-key>.history`.
+/// Scoped per socket so separate servers (e.g. `plain.sock` or `-S`) never
+/// prune each other's pane history.
+pub fn history_dir(socket: &str) -> Option<PathBuf> {
+    Some(dir()?.join(format!("{}.history", socket_key(socket))))
+}
+
+/// Whether `id` is a safe filename component for a pane history file.
+pub fn valid_history_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Generate a fresh, collision-resistant history ID for a pane.
+pub fn new_history_id(pane_id: u32) -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0u128, |d| d.as_nanos());
+    format!("{:x}-{:x}-{pane_id}", nanos, std::process::id())
+}
+
+/// Path to the history file for `id` under `socket`, ensuring the parent
+/// directory exists with `0700` permissions when `create_dir` is true.
+pub fn history_path(socket: &str, id: &str, create_dir: bool) -> Option<PathBuf> {
+    if !valid_history_id(id) {
+        return None;
+    }
+    let dir = history_dir(socket)?;
+    if create_dir {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).ok()?;
+    }
+    Some(dir.join(id))
+}
+
+/// Remove any per-pane history file for `socket` not in `keep`, and delete the
+/// directory itself if it becomes empty and `remove_empty_dir` is true.
+pub fn prune_history(socket: &str, keep: &std::collections::HashSet<String>, remove_empty_dir: bool) {
+    let Some(dir) = history_dir(socket) else { return };
+    let Ok(entries) = fs::read_dir(&dir) else { return };
+    let mut remaining = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let kept = name.to_str().is_some_and(|s| keep.contains(s));
+        if !kept {
+            let _ = fs::remove_file(entry.path());
+        } else {
+            remaining += 1;
+        }
+    }
+    if remove_empty_dir && remaining == 0 {
+        let _ = fs::remove_dir(&dir);
+    }
+}
+
+/// The snapshot files of the server at `socket`: the live one, its previous
+/// backup (for power-loss resilience), and the restorable one. Named after the
+/// whole socket path, so servers on different sockets keep their own.
+pub fn paths(socket: &str) -> Option<(PathBuf, PathBuf)> {
+    let key = socket_key(socket);
     let dir = dir()?;
     Some((dir.join(format!("{key}.toml")), dir.join(format!("{key}.restorable.toml"))))
+}
+
+/// The previous-generation backup of a live snapshot path (`<live>.prev.toml`).
+pub fn prev_path(live: &Path) -> PathBuf {
+    live.with_extension("prev.toml")
+}
+
+/// Write `snap` to `live`, keeping the previous copy at `prev_path(live)` as a
+/// fallback in case a crash happens mid-write or leaves an empty snapshot.
+pub fn save_live(live: &Path, snap: &Snapshot) -> std::io::Result<()> {
+    if live.exists() {
+        let _ = fs::copy(live, prev_path(live));
+    }
+    save(live, snap)
 }
 
 /// Write `snap` to `path` so that the file is either the old one or the new
@@ -435,6 +525,7 @@ mod tests {
                 cwd: Some(cwd.into()),
                 command: cmd.iter().map(|s| s.to_string()).collect(),
                 text: "\x1b[0;31mred\x1b[0m\r\nplain \"quoted\"\r\n".into(),
+                history_id: None,
             })
         };
         let snap = Snapshot {

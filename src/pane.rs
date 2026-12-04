@@ -113,6 +113,8 @@ pub struct Pane {
     parser: Processor,
     /// Spots the status requests the emulator leaves unanswered.
     status: status::Scanner,
+    /// Spots OSC 133 (prompt marks) and OSC 7 (working directory).
+    osc: status::OscScanner,
     events: Arc<Mutex<Vec<TermEvent>>>,
     master: Box<dyn MasterPty + Send>,
     writer: SyncSender<Vec<u8>>,
@@ -143,6 +145,30 @@ pub struct Pane {
     pub printed: bool,
     /// Someone typed or pasted into the pane.
     pub touched: bool,
+    /// Stable ID for this pane's persistent shell command history file.
+    pub history_id: Option<String>,
+    /// Working directory reported by the shell via OSC 7 (works even over SSH).
+    pub osc_cwd: Option<PathBuf>,
+    /// Whether the shell has signalled its prompt is ready via OSC 133;B.
+    pub prompt_ready: bool,
+    /// Last command exit code reported via OSC 133;D.
+    pub last_exit_code: Option<i32>,
+    /// Agent/program status reported via OSC 7501.
+    pub program_status: Option<status::ProgramStatus>,
+    /// Progress percentage (0..=100) reported via OSC 9;4.
+    pub progress: Option<u8>,
+    /// Pane needs user attention (OSC 7501 blocked/error or notification while unfocused).
+    pub attention: bool,
+    /// Latest desktop notification emitted by this pane, waiting for the server to forward.
+    pub pending_notify: Option<(Option<String>, String)>,
+    /// Grid line numbers of OSC 133;A prompts (shifted as scrollback grows).
+    prompt_lines: Vec<i32>,
+    /// Grid line where the current command's output began (OSC 133;C).
+    cmd_start_line: Option<i32>,
+    /// Last recorded `grid().history_size()` to shift line markers on scroll.
+    last_history_size: usize,
+    /// Captured output of the last completed command (OSC 133;C → OSC 133;D).
+    pub last_output: String,
 }
 
 /// Marker for "the program never chose a cursor shape": DECSCUSR cannot
@@ -282,6 +308,7 @@ impl Pane {
             term,
             parser: Processor::new(),
             status: status::Scanner::default(),
+            osc: status::OscScanner::default(),
             events,
             master: pair.master,
             writer,
@@ -300,7 +327,35 @@ impl Pane {
             spawned: Instant::now(),
             printed: false,
             touched: false,
+            history_id: None,
+            osc_cwd: None,
+            prompt_ready: false,
+            last_exit_code: None,
+            program_status: None,
+            progress: None,
+            attention: false,
+            pending_notify: None,
+            prompt_lines: Vec::new(),
+            cmd_start_line: None,
+            last_history_size: 0,
+            last_output: String::new(),
         })
+    }
+
+    fn sync_scroll_marks(&mut self) {
+        let hist = self.term.grid().history_size();
+        if hist > self.last_history_size {
+            let delta = (hist - self.last_history_size) as i32;
+            let top = self.term.topmost_line().0;
+            for line in &mut self.prompt_lines {
+                *line -= delta;
+            }
+            self.prompt_lines.retain(|&l| l >= top);
+            if let Some(ref mut start) = self.cmd_start_line {
+                *start = (*start - delta).max(top);
+            }
+        }
+        self.last_history_size = hist;
     }
 
     /// Feed program output into the emulator.
@@ -309,17 +364,80 @@ impl Pane {
         let mut notices = Vec::new();
         let mut start = 0;
         for (i, b) in bytes.iter().enumerate() {
+            if let Some(ev) = self.osc.push(*b) {
+                match ev {
+                    status::OscEvent::PromptStart => {
+                        self.parser.advance(&mut self.term, &bytes[start..=i]);
+                        start = i + 1;
+                        self.sync_scroll_marks();
+                        let line = self.term.grid().cursor.point.line.0;
+                        if self.prompt_lines.last().copied() != Some(line) {
+                            self.prompt_lines.push(line);
+                            if self.prompt_lines.len() > 500 {
+                                self.prompt_lines.remove(0);
+                            }
+                        }
+                    }
+                    status::OscEvent::PromptEnd => self.prompt_ready = true,
+                    status::OscEvent::CommandStart => {
+                        self.parser.advance(&mut self.term, &bytes[start..=i]);
+                        start = i + 1;
+                        self.sync_scroll_marks();
+                        self.prompt_ready = false;
+                        self.cmd_start_line = Some(self.term.grid().cursor.point.line.0);
+                        if self.program_status.is_some_and(|s| !matches!(s, status::ProgramStatus::Working)) {
+                            self.program_status = None;
+                        }
+                        self.progress = None;
+                    }
+                    status::OscEvent::CommandDone(code) => {
+                        self.parser.advance(&mut self.term, &bytes[start..=i]);
+                        start = i + 1;
+                        self.sync_scroll_marks();
+                        self.last_exit_code = code;
+                        if let Some(cmd_start) = self.cmd_start_line.take() {
+                            let cursor = self.term.grid().cursor.point.line.0;
+                            let end_line = (cursor - 1).max(cmd_start);
+                            let p_start = Point::new(Line(cmd_start), Column(0));
+                            let p_end = Point::new(Line(end_line), self.term.last_column());
+                            let captured = self.term.bounds_to_string(p_start, p_end);
+                            let trimmed = captured.trim();
+                            if !trimmed.is_empty() {
+                                self.last_output = trimmed.to_string();
+                            }
+                        }
+                    }
+                    status::OscEvent::Cwd(path) => self.osc_cwd = Some(path),
+                    status::OscEvent::ProgramStatus(st) => {
+                        self.program_status = st;
+                        if st.is_some_and(status::ProgramStatus::needs_attention) {
+                            self.attention = true;
+                        } else if matches!(
+                            st,
+                            None | Some(status::ProgramStatus::Idle | status::ProgramStatus::Working)
+                        ) {
+                            self.attention = false;
+                        }
+                    }
+                    status::OscEvent::Progress(pct) => self.progress = pct,
+                    status::OscEvent::Notify { title, body } => {
+                        self.pending_notify = Some((title, body));
+                    }
+                }
+            }
             if let Some(request) = self.status.push(*b) {
                 // Answer with the state right after the request, and after
                 // whatever the emulator owes for the output before it, so
                 // replies keep their order.
                 self.parser.advance(&mut self.term, &bytes[start..=i]);
                 start = i + 1;
+                self.sync_scroll_marks();
                 notices.extend(self.drain_events());
                 self.write(status::reply(&request, &self.term.grid().cursor.template));
             }
         }
         self.parser.advance(&mut self.term, &bytes[start..]);
+        self.sync_scroll_marks();
         notices.extend(self.drain_events());
         notices
     }
@@ -409,6 +527,7 @@ impl Pane {
 
     pub fn send_key(&mut self, key: Key) {
         self.touched = true;
+        self.attention = false;
         self.snap_to_bottom();
         let bytes = input::encode_key(key, self.mode());
         self.write(bytes);
@@ -416,9 +535,18 @@ impl Pane {
 
     pub fn send_paste(&mut self, text: &str) {
         self.touched = true;
+        self.attention = false;
         self.snap_to_bottom();
         let bytes = input::encode_paste(text, self.mode());
         self.write(bytes);
+    }
+
+    /// Notify the program of focus gain/loss when it enabled mode `?1004`
+    /// (used by Neovim `FocusGained` / `autoread`, Helix, etc.).
+    pub fn send_focus(&self, focused: bool) {
+        if self.mode().contains(TermMode::FOCUS_IN_OUT) {
+            self.write(if focused { b"\x1b[I".to_vec() } else { b"\x1b[O".to_vec() });
+        }
     }
 
     /// Forward a mouse event at pane-local coordinates, if the program wants it.
@@ -451,6 +579,29 @@ impl Pane {
     pub fn clear_history(&mut self) {
         self.term.grid_mut().clear_history();
         self.term.scroll_display(Scroll::Bottom);
+        self.prompt_lines.clear();
+        self.cmd_start_line = None;
+        self.last_history_size = 0;
+    }
+
+    /// Jump the copy-mode cursor to the previous OSC 133;A prompt mark.
+    pub fn copy_prev_prompt(&mut self) -> bool {
+        let cur = self.term.vi_mode_cursor.point.line.0;
+        let Some(&line) = self.prompt_lines.iter().rev().find(|&&l| l < cur) else {
+            return false;
+        };
+        self.term.vi_goto_point(Point::new(Line(line), Column(0)));
+        true
+    }
+
+    /// Jump the copy-mode cursor to the next OSC 133;A prompt mark.
+    pub fn copy_next_prompt(&mut self) -> bool {
+        let cur = self.term.vi_mode_cursor.point.line.0;
+        let Some(&line) = self.prompt_lines.iter().find(|&&l| l > cur) else {
+            return false;
+        };
+        self.term.vi_goto_point(Point::new(Line(line), Column(0)));
+        true
     }
 
     // ----- copy mode ------------------------------------------------------
@@ -542,6 +693,27 @@ impl Pane {
         let Some(lines) = lines else { return text.to_string() };
         let skip = text.lines().count().saturating_sub(lines);
         text.lines().skip(skip).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The currently visible lines on screen (respecting `display_offset`).
+    pub fn visible_lines(&self) -> Vec<String> {
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        let rows = self.term.screen_lines();
+        let offset = grid.display_offset() as i32;
+        let mut out = Vec::with_capacity(rows);
+        for y in 0..rows {
+            let row = &grid[Line(y as i32 - offset)];
+            let mut s = String::with_capacity(cols);
+            for x in 0..cols {
+                let cell = &row[Column(x)];
+                if !cell.flags.contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER) {
+                    s.push(if cell.c.is_control() { ' ' } else { cell.c });
+                }
+            }
+            out.push(s);
+        }
+        out
     }
 
     /// Select everything, scrollback included.
@@ -660,7 +832,10 @@ impl Pane {
     }
 
     pub fn cwd(&self) -> Option<PathBuf> {
-        self.foreground_pid().and_then(procinfo::cwd).or_else(|| self.pid.and_then(|p| procinfo::cwd(p as i32)))
+        self.foreground_pid()
+            .and_then(procinfo::cwd)
+            .or_else(|| self.pid.and_then(|p| procinfo::cwd(p as i32)))
+            .or_else(|| self.osc_cwd.clone())
     }
 
     /// Snapshot of the PIDs to inspect off-thread for `apply_poll`.
@@ -691,6 +866,13 @@ impl Pane {
                 changed = true;
             }
         }
+        let place = match (&self.name, &self.osc_cwd, place) {
+            // Over SSH, `/proc` only sees the local `ssh` process's CWD; prefer
+            // the remote shell's OSC 7 directory when available.
+            (name, Some(remote), _) if name == "ssh" => Some((remote.clone(), None)),
+            (_, Some(osc), None) => Some((osc.clone(), None)),
+            (_, _, p) => p,
+        };
         if place != self.place {
             self.place = place;
             changed = true;

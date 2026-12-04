@@ -47,6 +47,10 @@ pub struct SnapState {
     pub failed: bool,
     /// How long a change waits before it is written.
     delay: Duration,
+    /// History IDs of panes that closed, queued for removal only after the
+    /// next debounced live snapshot commits (never eagerly on pane exit, so a
+    /// reboot that kills shells before SIGTERM never loses their history).
+    pub dropped_history: Vec<String>,
 }
 
 struct Typing {
@@ -54,14 +58,16 @@ struct Typing {
     since: Instant,
     /// When the shell last printed something.
     output: Option<Instant>,
+    /// True once the shell signalled its prompt is ready via OSC 133;B.
+    prompt_ready: bool,
 }
 
 impl Typing {
-    /// Type once the shell has drawn its prompt and gone quiet, or after a
-    /// while regardless. Typed earlier, the text shows up before the
-    /// prompt, and some shells print it twice.
+    /// Type as soon as the shell emits OSC 133;B (prompt ready), or once it has
+    /// drawn its prompt and gone quiet, or after a fallback timeout.
     fn ready(&self, now: Instant) -> bool {
-        self.output.is_some_and(|t| now.duration_since(t) >= Duration::from_millis(150))
+        self.prompt_ready
+            || self.output.is_some_and(|t| now.duration_since(t) >= Duration::from_millis(150))
             || now.duration_since(self.since) >= Duration::from_secs(3)
     }
 }
@@ -88,14 +94,22 @@ impl SnapState {
             clean: false,
             failed: false,
             delay: Duration::from_millis(ms),
+            dropped_history: Vec::new(),
         }
     }
 
     /// When something is due: a write or a command to type.
     pub fn next_timer(&self) -> Option<Instant> {
-        let typing = self.typing.values().map(|t| match t.output {
-            Some(o) => (o + Duration::from_millis(150)).min(t.since + Duration::from_secs(3)),
-            None => t.since + Duration::from_secs(3),
+        let now = Instant::now();
+        let typing = self.typing.values().map(|t| {
+            if t.prompt_ready {
+                now
+            } else {
+                match t.output {
+                    Some(o) => (o + Duration::from_millis(150)).min(t.since + Duration::from_secs(3)),
+                    None => t.since + Duration::from_secs(3),
+                }
+            }
         });
         typing.chain(self.due).min()
     }
@@ -110,35 +124,127 @@ impl Server {
     /// did not end cleanly: it becomes the restorable one.
     pub(super) fn snapshot_start(&mut self) {
         let Some((live, restorable)) = snapshot::paths(&self.socket) else { return };
+        let prev = snapshot::prev_path(&live);
         if !self.config.restore {
             let _ = std::fs::remove_file(&live);
+            let _ = std::fs::remove_file(&prev);
             let _ = std::fs::remove_file(&restorable);
             return;
         }
-        if live.exists() {
+        let recovered = snapshot::load(&live)
+            .filter(|s| !s.sessions.is_empty())
+            .or_else(|| snapshot::load(&prev).filter(|s| !s.sessions.is_empty()));
+        if let Some(mut cur) = recovered {
             if restorable.exists() {
-                // Keep any un-restored sessions from an earlier crash alongside
-                // the newly crashed ones instead of overwriting them.
-                match (snapshot::load(&restorable), snapshot::load(&live)) {
-                    (Some(mut prev), Some(mut cur)) => {
-                        cur.sessions.append(&mut prev.sessions);
-                        if snapshot::save(&restorable, &cur).is_ok() {
-                            let _ = std::fs::remove_file(&live);
-                        }
-                    }
-                    (None, Some(_)) => {
-                        let _ = std::fs::rename(&live, &restorable);
-                    }
-                    (_, None) => {
-                        let _ = std::fs::remove_file(&live);
-                    }
+                // Keep any un-restored sessions from an earlier crash/save alongside
+                // the newly recovered ones instead of overwriting them.
+                if let Some(mut old) = snapshot::load(&restorable) {
+                    cur.sessions.append(&mut old.sessions);
                 }
-            } else {
-                let _ = std::fs::rename(&live, &restorable);
             }
+            if snapshot::save(&restorable, &cur).is_ok() {
+                let _ = std::fs::remove_file(&live);
+                let _ = std::fs::remove_file(&prev);
+            }
+        } else {
+            let _ = std::fs::remove_file(&live);
+            let _ = std::fs::remove_file(&prev);
         }
         self.snap.restorable = snapshot::load(&restorable).filter(|s| !s.sessions.is_empty());
         self.snap.files = Some((live, restorable));
+        let keep = self.snap.restorable.as_ref().map(Snapshot::history_ids).unwrap_or_default();
+        snapshot::prune_history(&self.socket, &keep, true);
+    }
+
+    /// Synchronously save all live sessions directly to the restorable snapshot.
+    /// Returns the number of sessions saved.
+    pub(super) fn save_sessions_now(&mut self) -> Result<usize, String> {
+        let Some((_, restorable)) = self.snap.files.clone() else {
+            return Err("session restore is disabled".into());
+        };
+        if self.sessions.is_empty() {
+            return Err("no sessions to save".into());
+        }
+        let (mut snap, probes) = self.capture_async();
+        fill_probes(&mut snap, &probes);
+        let count = snap.sessions.len();
+        snapshot::save(&restorable, &snap)
+            .map_err(|e| format!("cannot save sessions to {}: {e}", restorable.display()))?;
+        self.snap.restorable = Some(snap);
+        self.snap.last_save = Instant::now();
+        Ok(count)
+    }
+
+    /// Save session `sid` as a reusable declarative layout template in
+    /// `~/.config/nerdmux/layouts/<layout_name>.toml`.
+    pub(super) fn save_layout(&mut self, sid: SessionId, layout_name: &str) -> Result<PathBuf, String> {
+        if !snapshot::valid_history_id(layout_name) {
+            return Err(format!("bad layout name {layout_name:?} (use letters, digits, - or _)"));
+        }
+        let Some(s) = self.sessions.iter().find(|s| s.id == sid) else {
+            return Err("no such session".into());
+        };
+        let (active, windows) = (s.active_index(), s.windows.clone());
+        let mut probes = Vec::new();
+        let saved_windows = windows
+            .iter()
+            .map(|w| SavedWindow {
+                name: w.name.clone(),
+                active: w.layout.panes().iter().position(|p| *p == w.active).unwrap_or(0),
+                zoomed: w.zoomed,
+                layout: self.saved_node(&w.layout, &mut probes),
+            })
+            .collect();
+        let mut snap = Snapshot {
+            version: snapshot::VERSION,
+            saved: snapshot::now(),
+            sessions: vec![SavedSession { name: layout_name.to_string(), active, windows: saved_windows }],
+        };
+        fill_probes(&mut snap, &probes);
+        fn strip_ephemeral(node: &mut SavedNode) {
+            match node {
+                SavedNode::Pane(p) => {
+                    p.text.clear();
+                    p.history_id = None;
+                }
+                SavedNode::Split { a, b, .. } => {
+                    strip_ephemeral(a);
+                    strip_ephemeral(b);
+                }
+            }
+        }
+        for w in &mut snap.sessions[0].windows {
+            strip_ephemeral(&mut w.layout);
+        }
+        let dir = crate::config::layouts_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        let path = dir.join(format!("{layout_name}.toml"));
+        let toml = toml_edit::ser::to_string_pretty(&snap.sessions[0]).map_err(|e| format!("{e}"))?;
+        std::fs::write(&path, toml).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        Ok(path)
+    }
+
+    /// Start (or reuse) a session defined in `~/.config/nerdmux/layouts/<layout_name>.toml`.
+    pub(super) fn start_layout(
+        &mut self,
+        layout_name: &str,
+        env: &[(String, String)],
+        cwd: &Path,
+        cols: u16,
+        rows: u16,
+    ) -> Result<SessionId, String> {
+        if !snapshot::valid_history_id(layout_name) {
+            return Err(format!("bad layout name {layout_name:?}"));
+        }
+        let path = crate::config::layouts_dir().join(format!("{layout_name}.toml"));
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read layout {}: {e}", path.display()))?;
+        let saved: SavedSession = toml_edit::de::from_str(&text)
+            .map_err(|e| format!("invalid layout {}: {}", path.display(), e.message()))?;
+        if let Some(existing) = self.sessions.iter().find(|s| s.name == saved.name).map(|s| s.id) {
+            return Ok(existing);
+        }
+        self.rebuild_session(&saved, env, cwd, cols, rows)
+            .ok_or_else(|| format!("could not start layout {layout_name:?}"))
     }
 
     /// When the server stops. A clean end removes the snapshot; being told
@@ -168,6 +274,13 @@ impl Server {
             thread::sleep(Duration::from_millis(10));
         }
         let _ = std::fs::remove_file(&live);
+        let _ = std::fs::remove_file(snapshot::prev_path(&live));
+        let keep = self.snap.restorable.as_ref().map(Snapshot::history_ids).unwrap_or_default();
+        snapshot::prune_history(&self.socket, &keep, true);
+    }
+
+    pub(super) fn note_dropped_history(&mut self, id: String) {
+        self.snap.dropped_history.push(id);
     }
 
     /// Called from `tick`: type restored commands, and write the snapshot
@@ -200,10 +313,14 @@ impl Server {
         }
     }
 
-    /// A pane printed: a command waiting for its shell waits a bit longer.
-    pub(super) fn snapshot_output(&mut self, pid: PaneId) {
+    /// A pane printed: a command waiting for its shell waits a bit longer,
+    /// unless OSC 133;B already signalled the prompt is ready.
+    pub(super) fn snapshot_output(&mut self, pid: PaneId, prompt_ready: bool) {
         if let Some(t) = self.snap.typing.get_mut(&pid) {
             t.output = Some(Instant::now());
+            if prompt_ready {
+                t.prompt_ready = true;
+            }
         }
     }
 
@@ -227,6 +344,18 @@ impl Server {
             return;
         }
         let (mut snap, probes) = self.capture_async();
+        let mut keep = snap.history_ids();
+        if let Some(rest) = &self.snap.restorable {
+            keep.extend(rest.history_ids());
+        }
+        for p in self.panes.values() {
+            if let Some(id) = &p.history_id {
+                keep.insert(id.clone());
+            }
+        }
+        let dropped: Vec<String> =
+            std::mem::take(&mut self.snap.dropped_history).into_iter().filter(|id| !keep.contains(id)).collect();
+        let socket = self.socket.clone();
         self.snap.last_save = Instant::now();
         let saving = self.snap.saving.clone();
         let terminating = self.snap.terminating.clone();
@@ -236,8 +365,14 @@ impl Server {
             .spawn(move || {
                 fill_probes(&mut snap, &probes);
                 if !terminating.load(Ordering::SeqCst) && !ended.load(Ordering::SeqCst) {
-                    if let Err(e) = snapshot::save(&live, &snap) {
+                    if let Err(e) = snapshot::save_live(&live, &snap) {
                         eprintln!("nerdmux: cannot save the sessions to {}: {e}", live.display());
+                    } else {
+                        for id in dropped {
+                            if let Some(path) = snapshot::history_path(&socket, &id, false) {
+                                let _ = std::fs::remove_file(path);
+                            }
+                        }
                     }
                 }
                 saving.store(false, Ordering::SeqCst);
@@ -297,7 +432,12 @@ impl Server {
             self.snap.text.insert(pid, snapshot::pane_text(&pane.term));
             pane.printed = false;
         }
-        SavedPane { cwd: None, command: Vec::new(), text: self.snap.text.get(&pid).cloned().unwrap_or_default() }
+        SavedPane {
+            cwd: None,
+            command: Vec::new(),
+            text: self.snap.text.get(&pid).cloned().unwrap_or_default(),
+            history_id: pane.history_id.clone(),
+        }
     }
 
     // ----- bringing sessions back ------------------------------------------
@@ -451,6 +591,7 @@ impl Server {
             cwd: cwd.to_path_buf(),
             used,
             plain: false,
+            scratch: None,
         });
         let area = self.session_area(sid)?;
         for w in &saved.windows {
@@ -502,7 +643,8 @@ impl Server {
         Ok(match node {
             SavedNode::Pane(saved) => {
                 let cwd = saved.cwd.as_ref().map(PathBuf::from).filter(|d| d.is_dir());
-                let pid = self.spawn_pane(sid, area.width, area.height, None, cwd)?;
+                let pid =
+                    self.spawn_pane_with_history(sid, area.width, area.height, None, cwd, saved.history_id.clone())?;
                 panes.push(pid);
                 if let Some(pane) = self.panes.get_mut(&pid) {
                     pane.feed(saved.text.as_bytes());
@@ -514,7 +656,9 @@ impl Server {
                     if snapshot::safe_to_rerun(&saved.command, &self.config.restore_programs) {
                         bytes.push(b'\r');
                     }
-                    self.snap.typing.insert(pid, Typing { bytes, since: Instant::now(), output: None });
+                    self.snap
+                        .typing
+                        .insert(pid, Typing { bytes, since: Instant::now(), output: None, prompt_ready: false });
                 }
                 Node::Leaf(pid)
             }

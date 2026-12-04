@@ -376,22 +376,111 @@ fn interactive(mut stream: UnixStream, request: Request) -> anyhow::Result<i32> 
     Ok(code)
 }
 
+#[cfg(target_os = "linux")]
+fn peer_pid(stream: &UnixStream) -> Option<libc::pid_t> {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: `getsockopt(SO_PEERCRED)` fills `ucred` when it returns 0.
+    unsafe {
+        let mut cred: libc::ucred = std::mem::zeroed();
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        if libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        ) == 0
+            && cred.pid > 0
+            && cred.uid == libc::getuid()
+        {
+            Some(cred.pid)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn peer_pid(stream: &UnixStream) -> Option<libc::pid_t> {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: `getsockopt(LOCAL_PEERPID)` fills `pid_t` when it returns 0.
+    unsafe {
+        let mut pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        if libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&mut pid as *mut libc::pid_t).cast(),
+            &mut len,
+        ) == 0
+            && pid > 0
+        {
+            Some(pid)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn peer_pid(_stream: &UnixStream) -> Option<libc::pid_t> {
+    None
+}
+
+/// An older server (before protocol v8) closes the connection on unknown
+/// `KillServerSave` instead of stopping. If it is still listening on `socket`,
+/// stop it with SIGTERM so it exits cleanly while keeping its auto-saved
+/// live snapshot on disk.
+fn stop_older_server_preserving_snapshot(socket: &Path) -> Option<i32> {
+    let probe = UnixStream::connect(socket).ok()?;
+    let pid = peer_pid(&probe);
+    drop(probe);
+    let Some(pid) = pid.filter(|&p| p as u32 != std::process::id()) else {
+        eprintln!(
+            "nerdmux: the running server is an older version that does not support `kill-server --save`; run `nerdmux kill-server` to stop it"
+        );
+        return Some(1);
+    };
+    // SAFETY: `pid` is the same-user process listening on our private socket.
+    if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+        eprintln!(
+            "nerdmux: the running server is an older version that does not support `kill-server --save`; run `nerdmux kill-server` to stop it"
+        );
+        return Some(1);
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if UnixStream::connect(socket).is_err() {
+            println!("stopped older server (kept its last auto-saved snapshot)");
+            return Some(0);
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    eprintln!("nerdmux: sent SIGTERM to older server (pid {pid}) but it is still stopping; try again in a moment");
+    Some(1)
+}
+
 pub fn run(socket: &Path, request: Request) -> anyhow::Result<i32> {
     let attaches = match &request {
         Request::Attach { .. } | Request::AttachPlain { .. } | Request::Restore => true,
-        Request::New { detached, .. } => !detached,
+        Request::New { detached, .. } | Request::Up { detached, .. } => !detached,
         _ => false,
     };
     let may_start = matches!(
         &request,
-        Request::New { .. } | Request::Attach { create: true, .. } | Request::AttachPlain { .. } | Request::Restore
+        Request::New { .. }
+            | Request::Attach { create: true, .. }
+            | Request::AttachPlain { .. }
+            | Request::Restore
+            | Request::Up { .. }
     );
     // A plain client is made to run inside another program, so it may.
     let nests = !matches!(request, Request::AttachPlain { .. });
     if attaches && nests && std::env::var_os("NERDMUX").is_some_and(|v| !v.is_empty()) {
         bail!("already inside nerdmux; use the session manager (Alt+Space s) to change session, or unset $NERDMUX to nest anyway");
     }
-    let retryable = !matches!(request, Request::Run { .. } | Request::Send { .. });
+    let retryable = !matches!(request, Request::Run { .. } | Request::Send { .. } | Request::KillServerSave);
     let mut attempt = 0;
     loop {
         attempt += 1;
@@ -405,6 +494,16 @@ pub fn run(socket: &Path, request: Request) -> anyhow::Result<i32> {
         };
         let result = if attaches { interactive(stream, request.clone()) } else { one_shot(stream, request.clone()) };
         match result {
+            Err(e) if matches!(request, Request::KillServerSave) && e.is::<ServerGone>() => {
+                if let Some(code) = stop_older_server_preserving_snapshot(socket) {
+                    return Ok(code);
+                }
+                if attempt < 3 {
+                    thread::sleep(Duration::from_millis(150));
+                    continue;
+                }
+                return Err(e);
+            }
             Err(e) if retryable && e.is::<ServerGone>() && attempt < 3 => thread::sleep(Duration::from_millis(150)),
             other => return other,
         }

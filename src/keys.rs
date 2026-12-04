@@ -62,8 +62,10 @@ pub enum Action {
     Arrange,
     NextLayout,
     BreakPane,
+    JoinPane,
     DisplayPanes,
     ToggleSync,
+    TogglePopup,
     ClearHistory,
     // Sessions
     NewSession,
@@ -76,11 +78,17 @@ pub enum Action {
     Switcher,
     /// List of sessions with keys to switch, create, rename and kill.
     Sessions,
+    /// Jump to the next pane or window that needs attention (bell, OSC 7501 blocked/error, notification).
+    NextAttention,
+    /// Save all live sessions for later restore.
+    SaveSessions,
     /// Offer the sessions saved before a crash or reboot.
     RestoreSessions,
     // Other
     CopyMode,
     CopyModePageUp,
+    CopyLastOutput,
+    QuickSelect,
     Paste,
     Palette,
     Help,
@@ -121,8 +129,10 @@ impl Action {
             Action::Arrange => "arrange".into(),
             Action::NextLayout => "next-layout".into(),
             Action::BreakPane => "break-pane".into(),
+            Action::JoinPane => "join-pane".into(),
             Action::DisplayPanes => "display-panes".into(),
             Action::ToggleSync => "toggle-sync".into(),
+            Action::TogglePopup => "popup".into(),
             Action::ClearHistory => "clear-history".into(),
             Action::NewSession => "new-session".into(),
             Action::NextSession => "next-session".into(),
@@ -133,9 +143,13 @@ impl Action {
             Action::Detach => "detach".into(),
             Action::Switcher => "switcher".into(),
             Action::Sessions => "sessions".into(),
+            Action::NextAttention => "next-attention".into(),
+            Action::SaveSessions => "save-sessions".into(),
             Action::RestoreSessions => "restore-sessions".into(),
             Action::CopyMode => "copy-mode".into(),
             Action::CopyModePageUp => "copy-mode-page-up".into(),
+            Action::CopyLastOutput => "copy-last-output".into(),
+            Action::QuickSelect => "quick-select".into(),
             Action::Paste => "paste".into(),
             Action::Palette => "command-palette".into(),
             Action::Help => "help".into(),
@@ -189,8 +203,10 @@ impl Action {
             }
             "next-layout" => Action::NextLayout,
             "break-pane" => Action::BreakPane,
+            "join-pane" | "move-pane" => Action::JoinPane,
             "display-panes" => Action::DisplayPanes,
             "toggle-sync" | "sync" => Action::ToggleSync,
+            "popup" | "toggle-popup" | "scratchpad" => Action::TogglePopup,
             "clear-history" => Action::ClearHistory,
             "new-session" => Action::NewSession,
             "next-session" => Action::NextSession,
@@ -201,9 +217,13 @@ impl Action {
             "detach" => Action::Detach,
             "switcher" | "choose-tree" | "find" => Action::Switcher,
             "sessions" | "session-manager" => Action::Sessions,
+            "next-attention" | "attention" => Action::NextAttention,
+            "save-sessions" | "save" => Action::SaveSessions,
             "restore-sessions" | "restore" => Action::RestoreSessions,
             "copy-mode" => Action::CopyMode,
             "copy-mode-page-up" => Action::CopyModePageUp,
+            "copy-last-output" => Action::CopyLastOutput,
+            "quick-select" | "hints" | "urls" => Action::QuickSelect,
             "paste" => Action::Paste,
             "command-palette" | "palette" => Action::Palette,
             "help" => Action::Help,
@@ -243,8 +263,10 @@ impl Action {
             Action::Arrange => "resize mode (arrows, Enter ends)".into(),
             Action::NextLayout => "cycle layout".into(),
             Action::BreakPane => "move pane to new window".into(),
+            Action::JoinPane => "move pane into another window".into(),
             Action::DisplayPanes => "go to pane by number".into(),
             Action::ToggleSync => "type in all panes".into(),
+            Action::TogglePopup => "floating scratchpad (toggle)".into(),
             Action::ClearHistory => "clear scrollback".into(),
             Action::NewSession => "new session".into(),
             Action::NextSession => "next session".into(),
@@ -255,9 +277,13 @@ impl Action {
             Action::Detach => "detach".into(),
             Action::Switcher => "find a session, window or pane".into(),
             Action::Sessions => "manage sessions".into(),
+            Action::NextAttention => "jump to next pane needing attention".into(),
+            Action::SaveSessions => "save sessions for restore".into(),
             Action::RestoreSessions => "restore saved sessions".into(),
             Action::CopyMode => "copy / scroll mode".into(),
             Action::CopyModePageUp => "scroll back one page".into(),
+            Action::CopyLastOutput => "copy last command output".into(),
+            Action::QuickSelect => "quick-select URLs, paths, hashes".into(),
             Action::Paste => "paste".into(),
             Action::Palette => "command palette".into(),
             Action::Help => "show all keys".into(),
@@ -296,8 +322,10 @@ impl Action {
             | Action::Resize(..)
             | Action::NextLayout
             | Action::BreakPane
+            | Action::JoinPane
             | Action::DisplayPanes
             | Action::ToggleSync
+            | Action::TogglePopup
             | Action::ClearHistory => "Panes",
             Action::NewSession
             | Action::NextSession
@@ -308,8 +336,14 @@ impl Action {
             | Action::Detach
             | Action::Switcher
             | Action::Sessions
+            | Action::NextAttention
+            | Action::SaveSessions
             | Action::RestoreSessions => "Sessions",
-            Action::CopyMode | Action::CopyModePageUp | Action::Paste => "Copy & paste",
+            Action::CopyMode
+            | Action::CopyModePageUp
+            | Action::CopyLastOutput
+            | Action::QuickSelect
+            | Action::Paste => "Copy & paste",
             _ => "General",
         }
     }
@@ -353,8 +387,10 @@ impl Action {
             Resize(Right, 5),
             NextLayout,
             BreakPane,
+            JoinPane,
             DisplayPanes,
             ToggleSync,
+            TogglePopup,
             ClearHistory,
             NewWindow,
             NextWindow,
@@ -373,8 +409,12 @@ impl Action {
             RenameSession,
             KillSession,
             Detach,
+            NextAttention,
+            SaveSessions,
             RestoreSessions,
             CopyMode,
+            CopyLastOutput,
+            QuickSelect,
             Paste,
             Help,
             Settings,
@@ -544,7 +584,9 @@ pub fn default_prefix_table() -> Table {
         (c('l'), NextLayout),
         (c('g'), DisplayPanes),
         (c('b'), BreakPane),
+        (c('j'), JoinPane),
         (c('a'), ToggleSync),
+        (c('o'), TogglePopup),
         (c('k'), ClearHistory),
         // Windows
         (c('t'), NewWindow),
@@ -560,9 +602,12 @@ pub fn default_prefix_table() -> Table {
         (c('N'), RenameSession),
         (c('X'), KillSession),
         (c('d'), Detach),
+        (c('!'), NextAttention),
         // Copy & paste
         (c('c'), CopyMode),
         (p(KeyCode::PageUp), CopyModePageUp),
+        (c('y'), CopyLastOutput),
+        (c('u'), QuickSelect),
         (c('v'), Paste),
         // General
         (c('p'), Palette),
