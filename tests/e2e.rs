@@ -152,7 +152,7 @@ impl Harness {
         let dir = self.dir.join(".local/state/nerdmux");
         std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| {
             let name = p.file_name().unwrap().to_string_lossy().into_owned();
-            name.ends_with(".toml") && !name.ends_with(".restorable.toml")
+            name.ends_with(".toml") && !name.ends_with(".restorable.toml") && !name.ends_with(".prev.toml")
         })
     }
 
@@ -185,15 +185,24 @@ impl Harness {
     /// Wait for the server to be gone, socket and process.
     fn wait_server_gone(&self, pid: i32) {
         let start = Instant::now();
-        // SAFETY: signal 0 only asks whether the process exists.
-        while unsafe { libc::kill(pid, 0) } == 0 {
+        loop {
+            // SAFETY: signal 0 only asks whether the process exists.
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
             // In containers/sandboxes without a reaping PID 1, an exited
             // double-forked server lingers as a zombie (`Z`) even though it
             // has already terminated.
-            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-                if stat.rfind(')').and_then(|i| stat[i + 1..].split_whitespace().next()) == Some("Z") {
-                    break;
-                }
+            let zombie = alive
+                && std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .ok()
+                    .and_then(|stat| {
+                        stat.rfind(')').and_then(|i| stat[i + 1..].split_whitespace().next()).map(|st| st == "Z")
+                    })
+                    .unwrap_or(false);
+            // After SIGKILL the socket file stays on disk until a new server
+            // binds it; also confirm the old listening socket is refusing
+            // connections before starting a replacement server.
+            if (!alive || zombie) && UnixStream::connect(self.socket()).is_err() {
+                break;
             }
             assert!(start.elapsed() < TIMEOUT, "server did not exit");
             std::thread::sleep(Duration::from_millis(20));
