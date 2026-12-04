@@ -24,7 +24,7 @@ Releases carry one static binary per platform: `x86_64-unknown-linux-musl`, `aar
 `aarch64-apple-darwin` (Apple Silicon).
 
 ```sh
-v=v0.1.4
+v=v0.2.0
 t=x86_64-unknown-linux-musl     # or aarch64-unknown-linux-musl, aarch64-apple-darwin
 curl -fLO https://github.com/Ndles/nerdmux/releases/download/$v/nerdmux-$v-$t.tar.gz
 curl -fLO https://github.com/Ndles/nerdmux/releases/download/$v/nerdmux-$v-$t.tar.gz.sha256
@@ -63,6 +63,11 @@ nerdmux                # attach to your last session, or start the first one
 | go to the session above/below  | `Alt+Shift+↑` `Alt+Shift+↓`             |
 | anything else                  | `Alt+Space`, then a key (a panel lists them) |
 | open a new window (tab)        | `Alt+Space t`                           |
+| toggle floating scratchpad     | `Alt+Space o`                           |
+| quick-select URL, path or SHA  | `Alt+Space u`                           |
+| copy last command output       | `Alt+Space y`                           |
+| move pane to another window    | `Alt+Space j`                           |
+| jump to pane needing attention | `Alt+Space !`                           |
 | manage sessions                | `Alt+Space s`                           |
 | change settings                | `Alt+Space ,`                           |
 | leave, keeping it all running  | `Alt+Space d`                           |
@@ -76,7 +81,11 @@ nerdmux new -s work            # start a named session
 nerdmux new -s build -- make   # ...running a command instead of a shell
 nerdmux ls                     # list sessions
 nerdmux attach -t work         # attach by name (a unique prefix is enough)
-nerdmux kill-server            # end everything
+nerdmux save                   # save running sessions for later restore
+nerdmux kill-server --save     # save sessions and stop the server (omit --save to discard)
+nerdmux popup -- lazygit       # open a one-off floating popup (omit command to toggle scratchpad)
+nerdmux save-layout work       # save the session as a reusable template in ~/.config/nerdmux/layouts/
+nerdmux up work                # start or attach to a saved layout template
 nerdmux action split-right     # run any action from a script or a pane
 nerdmux new-window -n top --reuse -- btop  # open a window running btop, or go back to it
 nerdmux attach --plain -t fleet  # no status bar or keys of its own, on a separate server: for use inside another program
@@ -89,6 +98,7 @@ away from your sessions.
 
 ```sh
 nerdmux run -t work -n tests --timeout 300 -- make test   # output on stdout, its exit code as ours
+nerdmux split -t work --right -- cargo watch              # split a pane and print the new pane id
 nerdmux send -t work:tests --enter -- 'git status'        # type into a pane; --interrupt sends Ctrl+C first
 nerdmux capture -t work -n 200                            # a pane's text, scrollback included
 nerdmux panes -t work                                     # one line per pane, tab-separated
@@ -104,10 +114,13 @@ active (1 or 0), columns, rows, directory and program.
 
 ### After a crash or reboot
 
-nerdmux keeps a snapshot of its sessions in `~/.local/state/nerdmux/`, readable only by you, and deletes it when it ends
-cleanly. If it did not, the next `nerdmux` offers the saved sessions back: each pane returns in its directory with its
-old text. On Linux, editors, pagers and monitors (nvim, less, btop, lazygit, ...) start again; anything else, such as a
-dev server or `ssh`, is typed at the prompt for you to run with Enter. Environment variables are not saved, since they
+nerdmux keeps a snapshot of its sessions (plus a previous-generation backup) in `~/.local/state/nerdmux/`, readable
+only by you, and deletes it when it ends cleanly. Use `nerdmux save` or `nerdmux kill-server --save` to save sessions
+on purpose before shutting down or upgrading. If the server was saved or stopped by a crash or reboot, the next
+`nerdmux` offers the sessions back: each pane returns in its directory with its old scrollback and its own shell command
+history (`↑`/`↓` recalls that pane's commands first, while `Ctrl+R` still searches global history). On both Linux and
+macOS, editors, pagers and monitors (nvim, less, btop, lazygit, ...) start again; anything else, such as a dev server
+or `ssh`, is typed at the prompt once ready for you to run with Enter. Environment variables are not saved, since they
 may hold secrets.
 
 ## Configuration
@@ -120,6 +133,8 @@ prefix = "ctrl+a"           # the leader
 status = "top"              # "top", "bottom" or "off"
 padding = 1                 # empty columns beside the panes; 0 if your terminal pads already
 padding_rows = 1            # empty rows on the edge away from the status bar
+pane_history = "layered"    # "layered", "isolated" or "off" (per-pane shell history)
+shell_integration = true    # OSC 133/7 prompt marks and per-pane history (even with prompt = false)
 restore_programs = ["k9s"]  # also started again after a crash
 
 [theme]
@@ -164,11 +179,20 @@ nerdmux keeps for itself. Edits to the file, from anywhere, show in running tool
   A `prefix` in your config always wins, and nerdmux then only warns if GNOME holds it.
 - **Chords that collide.** `Alt+arrows` jump by word in some shell setups. Unbind what you miss with
   `"alt+left" = "none"`.
-- **The prompt.** Shells in panes (bash, zsh, fish) load your own startup files, aliases and all, then get a `∷` prompt
-  in the accent color, since the status bar already shows the directory and branch. Your dotfiles are not touched:
-  bash gets an `--rcfile` that reads `~/.bashrc` first, zsh a `ZDOTDIR` that hands back to yours, fish an
-  `--init-command`. `prompt_mark` picks another mark (`∷` is a math sign, so fonts center it on the line, and nearly
-  every monospace font has it), and `prompt = false` keeps your own prompt.
+- **The prompt and shell integration.** Shells in panes (bash, zsh, fish) load your own startup files, aliases and all,
+  then get a `∷` prompt in the accent color (since the status bar already shows the directory and branch), per-pane
+  persistent command history, and OSC 133/7 prompt and directory marks. Your dotfiles are not touched: bash gets an
+  `--rcfile` that reads `~/.bashrc` first, zsh a `ZDOTDIR` that hands back to yours, fish an `--init-command`.
+  `prompt_mark` picks another mark (`∷` is a math sign, so fonts center it on the line, and nearly every monospace font
+  has it), and `prompt = false` keeps your own prompt while keeping `shell_integration` active. In Copy Mode
+  (`Alt+Space c`), `[` and `]` jump between prompts; `Alt+Space y` copies the last command's output.
+- **Agent status, progress and notifications.** Panes understand OSC 7501 (`working`, `blocked`, `done`, `error`),
+  OSC 9;4 progress bars, and OSC 9/99/777 notifications. Window tabs show status badges (`●`, `?`, `✓`, `✗`), the
+  status bar shows progress, and `Alt+Space !` jumps straight to the next pane waiting for input.
+- **Shift+Enter.** Inserts a literal newline instead of submitting immediately (via Kitty keyboard protocol `CSI 13;2u`
+  for TUIs that support it, bracketed paste newline for modern shells, or `ESC CR` fallback).
+- **Focus events.** Panes that ask for terminal focus tracking (`?1004`) receive focus-in/out events as you move between
+  them.
 - **The title.** nerdmux titles the terminal `session › program`. Titles a shell sets for itself at its prompt (Ubuntu's
   `user@host: dir`) are ignored; a program's own, such as an editor's, shows while it runs. Variables that name the
   outer terminal (`VTE_VERSION`, `GNOME_TERMINAL_SCREEN`, `KITTY_WINDOW_ID`, ...) are kept out of panes, so its shell
@@ -202,3 +226,7 @@ tmux and Zellij are both excellent; nerdmux makes different choices.
 ## License
 
 MIT © 2026 Pavel Kuksa. See [LICENSE](LICENSE).
+
+nerdmux is an independent personal open-source project maintained on a best-effort basis, with no warranty, support
+commitment, or SLA. It has not undergone a formal third-party security audit; use it at your own risk. As stated in the
+[MIT License](LICENSE), the software is provided "as is", without liability for damages, downtime, or data loss.
