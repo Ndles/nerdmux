@@ -1097,6 +1097,9 @@ fn a_stalled_client_does_not_hold_up_the_others() {
     assert!(started.elapsed() < Duration::from_secs(8), "output crawled: {:?}", started.elapsed());
     c.run("echo responsive-$((30+1))");
     c.wait_text("responsive-31");
+    c.wait_for("prompt after responsive-31", |s| {
+        s.iter().skip_while(|l| !l.contains("responsive-31")).skip(1).any(|l| l.trim_start().starts_with('$'))
+    });
 
     // Once the slow client reads again it ends up with the same picture.
     let mut late = Client::new(stalled, 80, 24);
@@ -1317,7 +1320,7 @@ fn theme_is_amber_on_dark_with_fallback_for_256_colors() {
     assert!(raw.contains("48;5;233"), "dark fallback missing");
 
     // Colors printed by programs land in the theme palette: ANSI green is #A3B57A.
-    rich.run("printf '\\033[32mgreen-text\\033[0m\\n'");
+    rich.run("printf '\\033[32mgreen-''text\\033[0m\\n'");
     rich.wait_text("green-text");
     assert!(rich.raw_text().contains("38;2;163;181;122"));
 }
@@ -1332,7 +1335,7 @@ fn panes_can_keep_the_terminals_own_colors() {
         &[("COLORTERM", "truecolor")],
     );
     c.wait_for("the status bar", |s| s.last().unwrap().contains("main"));
-    c.run("printf '\\033[32mgreen-text\\033[0m\\n'");
+    c.run("printf '\\033[32mgreen-''text\\033[0m\\n'");
     c.wait_text("green-text");
     let raw = c.raw_text();
     assert!(raw.contains("\x1b[32m") || raw.contains(";32m"), "ANSI green should pass through as index 2");
