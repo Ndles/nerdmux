@@ -2174,11 +2174,15 @@ fn restored_windows_keep_history_after_empty_restore_reboot_and_other_server() {
 
     // 4. Simulate a real reboot: shells exit moments before SIGTERM reaches
     //    the server, so drop_pane runs before terminating() is set.
+    //    Look up shell PIDs first so process-spawn overhead cannot exceed
+    //    NERDMUX_SNAPSHOT_MS (200ms) before SIGTERM arrives.
     let srv_pid = h.server_pid();
+    let shells = h.shell_pids(srv_pid);
     drop(c);
-    // Kill child shells of the server first, then SIGTERM the server.
-    let _ = Command::new("pkill").args(["-KILL", "-P", &srv_pid.to_string()]).status();
-    std::thread::sleep(Duration::from_millis(80));
+    for shell in shells {
+        unsafe { libc::kill(shell, libc::SIGKILL) };
+    }
+    std::thread::sleep(Duration::from_millis(20));
     unsafe {
         libc::kill(srv_pid as libc::pid_t, libc::SIGTERM);
     }
