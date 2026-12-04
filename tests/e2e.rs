@@ -152,7 +152,7 @@ impl Harness {
         let dir = self.dir.join(".local/state/nerdmux");
         std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| {
             let name = p.file_name().unwrap().to_string_lossy().into_owned();
-            name.ends_with(".toml") && !name.ends_with(".restorable.toml")
+            name.ends_with(".toml") && !name.ends_with(".restorable.toml") && !name.ends_with(".prev.toml")
         })
     }
 
@@ -185,15 +185,24 @@ impl Harness {
     /// Wait for the server to be gone, socket and process.
     fn wait_server_gone(&self, pid: i32) {
         let start = Instant::now();
-        // SAFETY: signal 0 only asks whether the process exists.
-        while unsafe { libc::kill(pid, 0) } == 0 {
+        loop {
+            // SAFETY: signal 0 only asks whether the process exists.
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
             // In containers/sandboxes without a reaping PID 1, an exited
             // double-forked server lingers as a zombie (`Z`) even though it
             // has already terminated.
-            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-                if stat.rfind(')').and_then(|i| stat[i + 1..].split_whitespace().next()) == Some("Z") {
-                    break;
-                }
+            let zombie = alive
+                && std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .ok()
+                    .and_then(|stat| {
+                        stat.rfind(')').and_then(|i| stat[i + 1..].split_whitespace().next()).map(|st| st == "Z")
+                    })
+                    .unwrap_or(false);
+            // After SIGKILL the socket file stays on disk until a new server
+            // binds it; also confirm the old listening socket is refusing
+            // connections before starting a replacement server.
+            if (!alive || zombie) && UnixStream::connect(self.socket()).is_err() {
+                break;
             }
             assert!(start.elapsed() < TIMEOUT, "server did not exit");
             std::thread::sleep(Duration::from_millis(20));
@@ -1050,7 +1059,8 @@ fn sets_the_terminal_title() {
     let h = Harness::new();
     let mut c = h.attach(80, 24);
     // The shell's own title is ignored: shells set one at every prompt.
-    c.run("printf '\\033]2;shell-title\\007'");
+    c.run("printf '\\033]2;shell-title\\007'; echo title-step-1");
+    c.wait_text("title-step-1");
     // A program's counts while it is in the foreground.
     c.run("sh -c \"printf '\\033]2;custom-title\\007'; sleep 1\"");
     let deadline = Instant::now() + TIMEOUT;
@@ -1087,6 +1097,9 @@ fn a_stalled_client_does_not_hold_up_the_others() {
     assert!(started.elapsed() < Duration::from_secs(8), "output crawled: {:?}", started.elapsed());
     c.run("echo responsive-$((30+1))");
     c.wait_text("responsive-31");
+    c.wait_for("prompt after responsive-31", |s| {
+        s.iter().skip_while(|l| !l.contains("responsive-31")).skip(1).any(|l| l.trim_start().starts_with('$'))
+    });
 
     // Once the slow client reads again it ends up with the same picture.
     let mut late = Client::new(stalled, 80, 24);
@@ -1307,7 +1320,7 @@ fn theme_is_amber_on_dark_with_fallback_for_256_colors() {
     assert!(raw.contains("48;5;233"), "dark fallback missing");
 
     // Colors printed by programs land in the theme palette: ANSI green is #A3B57A.
-    rich.run("printf '\\033[32mgreen-text\\033[0m\\n'");
+    rich.run("printf '\\033[32mgreen-''text\\033[0m\\n'");
     rich.wait_text("green-text");
     assert!(rich.raw_text().contains("38;2;163;181;122"));
 }
@@ -1322,7 +1335,7 @@ fn panes_can_keep_the_terminals_own_colors() {
         &[("COLORTERM", "truecolor")],
     );
     c.wait_for("the status bar", |s| s.last().unwrap().contains("main"));
-    c.run("printf '\\033[32mgreen-text\\033[0m\\n'");
+    c.run("printf '\\033[32mgreen-''text\\033[0m\\n'");
     c.wait_text("green-text");
     let raw = c.raw_text();
     assert!(raw.contains("\x1b[32m") || raw.contains(";32m"), "ANSI green should pass through as index 2");
@@ -2018,4 +2031,376 @@ fn a_session_on_another_socket_is_untouched_by_these_commands() {
     a.nerdmux(&["send", "-t", "main", "--enter", "--", "echo", "only-$((1+1))"]);
     wait_capture(&a, &["-t", "main"], |t| t.contains("only-2"));
     assert!(!b.stdout(&["capture", "-t", "main"]).contains("only-2"));
+}
+
+#[test]
+fn save_and_kill_server_save_restore_cleanly() {
+    let h = Harness::new();
+    let mut c = h.attach(80, 24);
+    c.run("echo saved-''marker");
+    c.wait_text("saved-marker");
+
+    let out = h.nerdmux(&["save"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("saved 1 session"), "{}", text(&out.stdout));
+
+    let pid = h.server_pid();
+    drop(c);
+    let out = h.nerdmux(&["kill-server", "--save"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    h.wait_server_gone(pid);
+
+    h.start_server();
+    let mut c = h.connect(80, 24, Request::Attach { target: None, create: true });
+    c.wait_text("Restore sessions?");
+    c.code(KeyCode::Enter);
+    c.wait_gone("Restore sessions?");
+    c.wait_text("saved-marker");
+}
+
+/// Modern interactive shell for shell-integration tests: `/bin/zsh` on macOS
+/// (macOS `/bin/bash` is 3.2 from 2007, lacking `PS0` and bracketed paste),
+/// `/bin/bash` on Linux.
+fn interactive_shell() -> Option<&'static str> {
+    let shell = if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/bash" };
+    std::path::Path::new(shell).exists().then_some(shell)
+}
+
+fn attach_mark(h: &Harness, cols: u16, rows: u16) -> Client {
+    let mut c = h.connect(cols, rows, Request::Attach { target: Some("main".into()), create: false });
+    c.wait_for("the nerdmux prompt", |s| s.iter().any(|l| l.trim_start().starts_with('∷')));
+    c
+}
+
+#[test]
+fn restored_panes_keep_individual_command_history() {
+    let Some(shell) = interactive_shell() else { return };
+    let h = Harness::start("prompt = true\n", shell);
+    let mut c = attach_mark(&h, 100, 24);
+
+    // Run a unique command in the left pane.
+    c.run("echo alpha-pane-cmd");
+    c.wait_text("alpha-pane-cmd");
+
+    // Split right and run a different unique command in the right pane.
+    c.key(Key::new(KeyCode::Enter, ALT));
+    c.wait_for("second pane prompt", |s| s.iter().filter(|l| l.contains('∷')).count() >= 2);
+    c.run("echo beta-pane-cmd");
+    c.wait_text("beta-pane-cmd");
+
+    // Save and shut down cleanly (simulating closing before reboot).
+    let pid = h.server_pid();
+    drop(c);
+    let out = h.nerdmux(&["kill-server", "--save"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    h.wait_server_gone(pid);
+
+    // Restart and restore the session.
+    h.start_server();
+    let mut c = h.connect(100, 24, Request::Attach { target: None, create: true });
+    c.wait_text("Restore sessions?");
+    c.code(KeyCode::Enter);
+    c.wait_gone("Restore sessions?");
+    c.wait_text("beta-pane-cmd");
+    // Give the freshly spawned shells a moment to finish rcfile + history load.
+    c.pump(Duration::from_millis(400));
+
+    // Active pane is the right pane: pressing Up must recall beta-pane-cmd.
+    c.code(KeyCode::Up);
+    c.wait_for("right pane recalls its own command", |s| {
+        s.iter().any(|l| l.contains("echo beta-pane-cmd") && l.contains('∷'))
+    });
+
+    // Move focus to the left pane: pressing Up must recall alpha-pane-cmd.
+    c.key(Key::new(KeyCode::Left, ALT));
+    c.pump(Duration::from_millis(100));
+    c.code(KeyCode::Up);
+    c.wait_for("left pane recalls its own command", |s| {
+        s.iter().any(|l| l.contains("echo alpha-pane-cmd") && l.contains('∷'))
+    });
+}
+
+#[test]
+fn restored_windows_keep_history_after_empty_restore_reboot_and_other_server() {
+    let Some(shell) = interactive_shell() else { return };
+    // 1. Start with 2 windows and NO commands run yet, then save & restore.
+    //    Closing the placeholder session while history dir is empty must NOT
+    //    delete the history dir out from under the restored panes.
+    let h = Harness::start("prompt = true\n", shell);
+    let mut c = attach_mark(&h, 100, 24);
+    c.key(Key::alt(' '));
+    c.key(Key::ch('t'));
+    c.wait_for("2 windows", |s| s.last().unwrap().contains("2 "));
+    let pid = h.server_pid();
+    drop(c);
+    assert!(h.nerdmux(&["kill-server", "--save"]).status.success());
+    h.wait_server_gone(pid);
+
+    h.start_server();
+    let mut c = h.connect(100, 24, Request::Attach { target: None, create: true });
+    c.wait_text("Restore sessions?");
+    c.code(KeyCode::Enter);
+    c.wait_gone("Restore sessions?");
+    c.pump(Duration::from_millis(400));
+
+    // 2. Run distinct commands in window 2 and window 1.
+    c.run("echo win2-unique-hist");
+    c.wait_text("win2-unique-hist");
+    c.key(Key::alt('1'));
+    c.pump(Duration::from_millis(150));
+    c.run("echo win1-unique-hist");
+    c.wait_text("win1-unique-hist");
+    // Wait for the live snapshot to save.
+    std::thread::sleep(Duration::from_millis(600));
+
+    // 3. A second server on another socket sharing XDG_STATE_HOME must not
+    //    prune our server's history files when starting or exiting cleanly.
+    let other_sock = h.dir.join("other.sock");
+    let bin = std::env::var("NERDMUX_TEST_BIN").unwrap_or_else(|_| BIN.to_string());
+    assert!(Command::new(&bin)
+        .args(["-S", other_sock.to_str().unwrap(), "new", "-d", "-s", "other"])
+        .env_clear()
+        .envs(h.env())
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new(&bin)
+        .args(["-S", other_sock.to_str().unwrap(), "kill-server"])
+        .env_clear()
+        .envs(h.env())
+        .status()
+        .unwrap()
+        .success());
+
+    // 4. Simulate a real reboot: shells exit moments before SIGTERM reaches
+    //    the server, so drop_pane runs before terminating() is set.
+    let srv_pid = h.server_pid();
+    drop(c);
+    // Kill child shells of the server first, then SIGTERM the server.
+    let _ = Command::new("pkill").args(["-KILL", "-P", &srv_pid.to_string()]).status();
+    std::thread::sleep(Duration::from_millis(80));
+    unsafe {
+        libc::kill(srv_pid as libc::pid_t, libc::SIGTERM);
+    }
+    h.wait_server_gone(srv_pid);
+
+    // 5. Restart and restore: each window must recall its own last command.
+    h.start_server();
+    let mut c = h.connect(100, 24, Request::Attach { target: None, create: true });
+    c.wait_text("Restore sessions?");
+    c.code(KeyCode::Enter);
+    c.wait_gone("Restore sessions?");
+    c.wait_text("win1-unique-hist");
+    c.pump(Duration::from_millis(400));
+
+    // Active window is window 1 -> Up must recall win1-unique-hist.
+    c.code(KeyCode::Up);
+    c.wait_for("window 1 recalls win1-unique-hist", |s| {
+        s.iter().any(|l| l.contains("echo win1-unique-hist") && l.contains('∷'))
+    });
+
+    // Switch to window 2 -> Up must recall win2-unique-hist (NOT win1!).
+    c.key(Key::alt('2'));
+    c.wait_text("win2-unique-hist");
+    c.pump(Duration::from_millis(150));
+    c.code(KeyCode::Up);
+    c.wait_for("window 2 recalls win2-unique-hist", |s| {
+        s.iter().any(|l| l.contains("echo win2-unique-hist") && l.contains('∷'))
+    });
+}
+
+#[test]
+fn shift_enter_inserts_newline_in_bash_without_submitting() {
+    let Some(shell) = interactive_shell() else { return };
+    let h = Harness::start("prompt = true\n", shell);
+    let mut c = attach_mark(&h, 80, 24);
+    let type_str = |c: &mut Client, s: &str| {
+        for ch in s.chars() {
+            c.key(Key::ch(ch));
+        }
+    };
+    type_str(&mut c, "echo line1");
+    c.key(Key::new(KeyCode::Enter, SHIFT));
+    c.pump(Duration::from_millis(150));
+    // Must NOT have executed yet (only typed, not printed as output on its own line).
+    let before = c.screen().join("\n");
+    assert!(!before.lines().any(|l| l.trim() == "line1"), "Shift+Enter submitted early:\n{before}");
+    type_str(&mut c, "echo line2");
+    c.code(KeyCode::Enter);
+    c.wait_for("both lines run after Enter", |s| {
+        s.iter().any(|l| l.trim() == "line1") && s.iter().any(|l| l.trim() == "line2")
+    });
+}
+
+#[test]
+fn osc_7501_status_badges_and_attention_jump() {
+    let h = Harness::new();
+    let mut c = h.attach(80, 24);
+    c.wait_text("$");
+    // Open a second window and emit OSC 7501 blocked status in window 1 from background.
+    h.nerdmux(&["new-window", "-n", "second"]);
+    c.wait_for("second tab active", |s| s.last().unwrap().contains("second"));
+    h.nerdmux(&["send", "-t", "main:1", "--enter", "--", "printf", "'\\033]7501;blocked\\007'"]);
+    c.wait_for("blocked badge on tab 1", |s| s.last().unwrap().contains("?"));
+    // Jump to the pane needing attention via leader + !.
+    c.key(Key::alt(' '));
+    c.key(Key::ch('!'));
+    c.wait_for("jumped back to window 1", |s| s.iter().any(|l| l.contains("7501;blocked")));
+}
+
+#[test]
+fn floating_scratchpad_toggles_and_preserves_state() {
+    let h = Harness::new();
+    let mut c = h.attach(90, 26);
+    c.wait_text("$");
+
+    // Open scratchpad via leader + o.
+    c.key(Key::alt(' '));
+    c.key(Key::ch('o'));
+    c.wait_text("Scratchpad");
+    c.run("echo scratch-''alive");
+    c.wait_text("scratch-alive");
+
+    // Hide scratchpad via leader + o.
+    c.key(Key::alt(' '));
+    c.key(Key::ch('o'));
+    c.wait_gone("Scratchpad");
+
+    // Reopen scratchpad: same shell and text are still there.
+    c.key(Key::alt(' '));
+    c.key(Key::ch('o'));
+    c.wait_text("Scratchpad");
+    c.wait_text("scratch-alive");
+
+    // Exiting the shell inside the scratchpad closes the popup cleanly.
+    c.run("exit");
+    c.wait_gone("Scratchpad");
+}
+
+#[test]
+fn quick_select_copies_url_and_join_pane_moves_pane_between_windows() {
+    let h = Harness::new();
+    let mut c = h.attach(90, 24);
+    c.wait_text("$");
+    c.run("echo 'visit https://example.com/nerdmux now'");
+    c.wait_text("https://example.com/nerdmux");
+
+    // Open Quick-Select via leader + u, press 'a' to copy the first match.
+    c.key(Key::alt(' '));
+    c.key(Key::ch('u'));
+    c.wait_text(" a ");
+    c.key(Key::ch('a'));
+    c.wait_text("copied 27 characters");
+
+    // Open a second window and join it back into window 1 via leader + j.
+    c.key(Key::alt(' '));
+    c.key(Key::ch('t'));
+    c.wait_for("2 tabs", |s| s.last().unwrap().contains("2 "));
+    c.key(Key::alt(' '));
+    c.key(Key::ch('j'));
+    c.wait_text("Move pane to window");
+    c.code(KeyCode::Enter);
+    c.wait_gone("Move pane to window");
+    c.wait_for("2 panes in window 1", |s| s.last().unwrap().contains("2 panes"));
+}
+
+#[test]
+fn split_cli_and_declarative_layouts_work() {
+    let h = Harness::new();
+    // `nerdmux split` splits the pane and returns the new pane ID.
+    let out = h.nerdmux(&["split", "-t", "main", "--right"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let new_id: u32 = text(&out.stdout).trim().parse().expect("numeric pane id");
+    assert!(new_id > 0);
+    assert_eq!(panes(&h).len(), 2);
+
+    // Save the 2-pane session as a reusable layout, kill it, and bring it back with `up`.
+    let out = h.nerdmux(&["save-layout", "-t", "main", "mydev"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(h.nerdmux(&["up", "-d", "mydev"]).status.success());
+    let dev_panes: Vec<_> = panes(&h).into_iter().filter(|p| p[0] == "mydev").collect();
+    assert_eq!(dev_panes.len(), 2, "{dev_panes:?}");
+}
+
+#[test]
+fn copy_last_output_captures_osc133_command_output() {
+    let Some(shell) = interactive_shell() else { return };
+    let h = Harness::start("prompt = true\n", shell);
+    let mut c = attach_mark(&h, 80, 24);
+    c.run("echo yank-me-output");
+    c.wait_text("yank-me-output");
+    c.pump(Duration::from_millis(150));
+
+    c.key(Key::alt(' '));
+    c.key(Key::ch('y'));
+    c.wait_text("copied 14 characters");
+}
+
+#[test]
+fn kill_server_save_works_across_protocol_versions() {
+    // 1. Current server accepts KillServerSave from a newer protocol version.
+    let h = Harness::new();
+    let mut c = h.attach(80, 24);
+    c.wait_text("$");
+    drop(c);
+
+    let mut stream = UnixStream::connect(h.socket()).unwrap();
+    write_msg(
+        &mut stream,
+        &C2S::Hello {
+            version: PROTOCOL_VERSION + 1,
+            cols: 80,
+            rows: 24,
+            cwd: "/tmp".into(),
+            env: vec![],
+            request: Request::KillServerSave,
+        },
+    )
+    .unwrap();
+    match read_msg::<_, S2C>(&mut stream).unwrap() {
+        S2C::Exit { message, code } => {
+            assert_eq!(code, 0, "unexpected error: {message}");
+            assert!(message.contains("saved 1 session"), "{message}");
+        }
+        other => panic!("expected Exit, got {other:?}"),
+    }
+
+    // 2. Client `kill-server --save` against an older server that closes the
+    //    connection on unknown tag 14 stops it via SIGTERM instead of leaving
+    //    it alive.
+    let sock = h.dir.join("older.sock");
+    let mut older = Command::new("python3")
+        .args([
+            "-c",
+            concat!(
+                "import signal, socket, sys\n",
+                "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n",
+                "s.bind(sys.argv[1])\n",
+                "s.listen(4)\n",
+                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n",
+                "while True:\n",
+                "    conn, _ = s.accept()\n",
+                "    conn.recv(4096)\n",
+                "    conn.close()\n",
+            ),
+            sock.to_str().unwrap(),
+        ])
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while !sock.exists() {
+        assert!(Instant::now() < deadline, "mock older server did not bind socket");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let bin = std::env::var("NERDMUX_TEST_BIN").unwrap_or_else(|_| BIN.to_string());
+    let out = Command::new(bin)
+        .args(["-S", sock.to_str().unwrap(), "kill-server", "--save"])
+        .env_clear()
+        .envs(h.env())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stdout={} stderr={}", text(&out.stdout), text(&out.stderr));
+    assert!(text(&out.stdout).contains("stopped older server"), "{}", text(&out.stdout));
+    assert!(older.wait().unwrap().success());
 }

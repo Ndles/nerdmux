@@ -160,6 +160,8 @@ pub struct Session {
     pub used: u64,
     /// The client that used it last attached with `--plain`: no status bar.
     pub plain: bool,
+    /// Persistent floating scratchpad pane for this session, if spawned.
+    pub scratch: Option<PaneId>,
 }
 
 impl Session {
@@ -782,8 +784,13 @@ impl Server {
             PaneEvent::Output(id, bytes) => {
                 let Some(pane) = self.panes.get_mut(&id) else { return };
                 let notices = pane.feed(&bytes);
+                let prompt_ready = pane.prompt_ready;
+                let notify = pane.pending_notify.take();
                 self.dirty = true;
-                self.snapshot_output(id);
+                self.snapshot_output(id, prompt_ready);
+                if let Some((title, body)) = notify {
+                    self.notify(id, title, body);
+                }
                 for n in notices {
                     match n {
                         Notice::Bell => self.bell(id),
@@ -957,7 +964,7 @@ impl Server {
         match msg {
             C2S::Hello { version, cols, rows, cwd, env, request } => {
                 let Some(link) = self.conns.remove(&id) else { return };
-                if version != PROTOCOL_VERSION && !matches!(request, Request::KillServer) {
+                if version != PROTOCOL_VERSION && !matches!(request, Request::KillServer | Request::KillServerSave) {
                     let message =
                         "nerdmux: this client and the running server are different versions; run `nerdmux kill-server` and start again"
                             .to_string();
@@ -983,12 +990,26 @@ impl Server {
                 self.on_paste(id, text);
             }
             C2S::Resize(cols, rows) => {
-                if let Some(c) = self.clients.get_mut(&id) {
+                let popup_pid = if let Some(c) = self.clients.get_mut(&id) {
                     c.cols = cols.max(1);
                     c.rows = rows.max(1);
                     c.prev = Buffer::empty(Rect::new(0, 0, c.cols, c.rows));
                     c.prev_links = vec![None; c.prev.content.len()];
                     c.full_redraw = true;
+                    match c.overlay {
+                        Some(Overlay::Popup { pane, .. }) => Some((pane, c.cols, c.rows)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some((pid, c, r)) = popup_pid {
+                    let inner = crate::render::popup_inner_rect(c, r);
+                    if let Some(p) = self.panes.get_mut(&pid) {
+                        p.resize(inner.width, inner.height);
+                    }
+                }
+                if self.clients.contains_key(&id) {
                     self.adopt_client_size(id);
                     self.dirty = true;
                 }
@@ -1036,6 +1057,22 @@ impl Server {
                 self.snap.clean = true;
                 reply(String::new(), 0);
                 self.shutdown = Some("[server exited]".into());
+            }
+            Request::Save => match self.save_sessions_now() {
+                Ok(n) => reply(format!("saved {n} session{}", if n == 1 { "" } else { "s" }), 0),
+                Err(e) => reply(format!("nerdmux: {e}"), 1),
+            },
+            Request::KillServerSave => {
+                let msg = match self.save_sessions_now() {
+                    Ok(n) => format!("saved {n} session{}", if n == 1 { "" } else { "s" }),
+                    Err(e) => {
+                        reply(format!("nerdmux: {e}"), 1);
+                        return;
+                    }
+                };
+                self.snap.clean = true;
+                reply(msg, 0);
+                self.shutdown = Some("[server saved and exited]".into());
             }
             Request::KillSession { target } => match self.find_session(&target) {
                 Some(sid) => {
@@ -1197,6 +1234,81 @@ impl Server {
                         }
                         reply(String::new(), 0);
                     }
+                    Err(e) => reply(format!("nerdmux: {e}"), 1),
+                }
+            }
+            Request::Popup { target, pane, title, command } => {
+                let by_pane = pane.and_then(|p| {
+                    self.sessions.iter().find(|s| s.windows.iter().any(|w| w.layout.contains(p))).map(|s| s.id)
+                });
+                let sid = match &target {
+                    Some(t) => self.find_session(t),
+                    None => by_pane.or_else(|| self.sessions.iter().max_by_key(|s| s.used).map(|s| s.id)),
+                };
+                let Some(sid) = sid else {
+                    reply("nerdmux: no such session".into(), 1);
+                    return;
+                };
+                let cid = self.clients.values().find(|c| c.session == sid && !c.plain).map(|c| c.id);
+                let Some(cid) = cid else {
+                    reply("nerdmux: no attached client for session".into(), 1);
+                    return;
+                };
+                if command.is_empty() {
+                    self.toggle_popup(cid, sid);
+                    reply(String::new(), 0);
+                } else {
+                    let label =
+                        title.unwrap_or_else(|| command[0].rsplit('/').next().unwrap_or(&command[0]).to_string());
+                    match self.open_popup(cid, sid, label, Some(command), Some(PathBuf::from(cwd)), false) {
+                        Ok(()) => reply(String::new(), 0),
+                        Err(e) => reply(format!("nerdmux: {e}"), 1),
+                    }
+                }
+            }
+            Request::Split { target, pane, axis, command } => {
+                let target_pane = match self.resolve_pane(target.as_deref(), pane) {
+                    Ok(pid) => pid,
+                    Err(e) => return reply(format!("nerdmux: {e}"), 1),
+                };
+                let Some((sid, wid)) = self.locate_pane(target_pane) else {
+                    return reply("nerdmux: pane not found".into(), 1);
+                };
+                let axis = match axis {
+                    1 => Some(Axis::Horizontal),
+                    2 => Some(Axis::Vertical),
+                    _ => None,
+                };
+                let cmd = (!command.is_empty()).then_some(command);
+                match self.split_pane(sid, wid, target_pane, axis, cmd, Some(PathBuf::from(cwd))) {
+                    Ok(new_pid) => reply(new_pid.to_string(), 0),
+                    Err(e) => reply(format!("nerdmux: {e}"), 1),
+                }
+            }
+            Request::SaveLayout { target, pane, name } => {
+                let by_pane = pane.and_then(|p| {
+                    self.sessions.iter().find(|s| s.windows.iter().any(|w| w.layout.contains(p))).map(|s| s.id)
+                });
+                let sid = match &target {
+                    Some(t) => self.find_session(t),
+                    None => by_pane.or_else(|| self.sessions.iter().max_by_key(|s| s.used).map(|s| s.id)),
+                };
+                let Some(sid) = sid else {
+                    return reply("nerdmux: no such session".into(), 1);
+                };
+                match self.save_layout(sid, &name) {
+                    Ok(path) => reply(format!("saved layout to {}", path.display()), 0),
+                    Err(e) => reply(format!("nerdmux: {e}"), 1),
+                }
+            }
+            Request::Up { name, detached } => {
+                let path = PathBuf::from(&cwd);
+                match self.start_layout(&name, &env, &path, cols, rows) {
+                    Ok(sid) if detached => {
+                        let sname = self.session_name(sid);
+                        reply(format!("started session {sname}"), 0);
+                    }
+                    Ok(sid) => self.attach(id, link.clone(), cols, rows, sid, caps, false),
                     Err(e) => reply(format!("nerdmux: {e}"), 1),
                 }
             }
@@ -1476,6 +1588,7 @@ impl Server {
             cwd: PathBuf::from(cwd),
             used,
             plain: false,
+            scratch: None,
         });
         let command = (!command.is_empty()).then_some(command);
         match self.new_window(sid, command, None) {
@@ -1503,10 +1616,23 @@ impl Server {
         command: Option<Vec<String>>,
         cwd: Option<PathBuf>,
     ) -> Result<PaneId, String> {
+        self.spawn_pane_with_history(sid, cols, rows, command, cwd, None)
+    }
+
+    fn spawn_pane_with_history(
+        &mut self,
+        sid: SessionId,
+        cols: u16,
+        rows: u16,
+        command: Option<Vec<String>>,
+        cwd: Option<PathBuf>,
+        restored_history: Option<String>,
+    ) -> Result<PaneId, String> {
         let id = self.id();
         let focus = self.bump();
         let session = self.sessions.iter().find(|s| s.id == sid).ok_or("no such session")?;
         let mut env = session.env.clone();
+        let mut pane_history_id: Option<String> = None;
         let command = command.unwrap_or_else(|| {
             let shell = self
                 .config
@@ -1517,15 +1643,48 @@ impl Server {
                 .unwrap_or_else(|| "/bin/sh".to_string());
             let mut argv = vec![shell];
             argv.extend(self.config.shell_args.iter().cloned());
-            if self.config.prompt {
+            let shell_name = argv[0].rsplit('/').next().unwrap_or("").trim_start_matches('-');
+            let supported_shell = matches!(shell_name, "bash" | "zsh" | "fish");
+            if supported_shell && (self.config.prompt || self.config.shell_integration) {
+                let want_history =
+                    self.config.shell_integration && self.config.pane_history != crate::config::PaneHistory::Off;
+                let history_id = if want_history {
+                    restored_history
+                        .filter(|h| crate::snapshot::valid_history_id(h))
+                        .or_else(|| Some(crate::snapshot::new_history_id(id)))
+                } else {
+                    None
+                };
+                let history_file = history_id.as_deref().and_then(|hid| {
+                    if matches!(shell_name, "bash" | "zsh") {
+                        crate::snapshot::history_path(&self.socket, hid, true)
+                    } else {
+                        None
+                    }
+                });
                 let dir = Path::new(&self.socket).with_extension("shell");
                 if std::fs::create_dir_all(&dir).is_ok() {
                     let mut sgr = b"\\e[1".to_vec();
                     crate::render::push_color(&mut sgr, self.config.theme.accent, true, true);
                     sgr.push(b'm');
                     let sgr = String::from_utf8_lossy(&sgr);
-                    crate::prompt::wrap(&mut argv, &mut env, &dir, &sgr, &self.config.prompt_mark);
+                    let wrap_opts = crate::prompt::WrapOpts {
+                        dir: &dir,
+                        set_prompt: self.config.prompt,
+                        sgr: &sgr,
+                        mark: &self.config.prompt_mark,
+                        history_file: history_file.as_deref(),
+                        history_id: history_id.as_deref(),
+                        history_mode: if self.config.shell_integration {
+                            self.config.pane_history
+                        } else {
+                            crate::config::PaneHistory::Off
+                        },
+                        osc133: self.config.shell_integration,
+                    };
+                    crate::prompt::wrap(&mut argv, &mut env, &wrap_opts);
                 }
+                pane_history_id = history_id;
             }
             argv
         });
@@ -1543,6 +1702,7 @@ impl Server {
         let mut pane =
             Pane::spawn(id, opts, self.pty_tx.clone()).map_err(|e| format!("cannot start {program}: {e}"))?;
         pane.last_focus = focus;
+        pane.history_id = pane_history_id;
         self.panes.insert(id, pane);
         Ok(id)
     }
@@ -1635,9 +1795,12 @@ impl Server {
     fn remove_session(&mut self, sid: SessionId) {
         let Some(idx) = self.session_index(sid) else { return };
         let session = self.sessions.remove(idx);
+        if let Some(scratch) = session.scratch {
+            self.drop_pane(scratch);
+        }
         for w in &session.windows {
             for pid in w.layout.panes() {
-                self.panes.remove(&pid);
+                self.drop_pane(pid);
             }
         }
         let affected: Vec<ClientId> = self.clients.values().filter(|c| c.session == sid).map(|c| c.id).collect();
@@ -1709,13 +1872,15 @@ impl Server {
         let Some(session) = self.sessions.iter_mut().find(|s| s.id == sid) else { return };
         let Some(idx) = session.windows.iter().position(|w| w.id == wid) else { return };
         let window = session.windows.remove(idx);
+        let empty = session.windows.is_empty();
         for pid in window.layout.panes() {
-            self.panes.remove(&pid);
+            self.drop_pane(pid);
         }
-        if session.windows.is_empty() {
+        if empty {
             self.remove_session(sid);
             return;
         }
+        let Some(session) = self.sessions.iter_mut().find(|s| s.id == sid) else { return };
         if session.last == Some(wid) {
             session.last = None;
         }
@@ -1742,9 +1907,34 @@ impl Server {
         None
     }
 
+    fn drop_pane(&mut self, pid: PaneId) {
+        if let Some(pane) = self.panes.remove(&pid) {
+            if !self.snap.terminating() {
+                if let Some(ref hid) = pane.history_id {
+                    self.note_dropped_history(hid.clone());
+                }
+            }
+        }
+    }
+
     fn close_pane(&mut self, pid: PaneId) {
+        // Clear any floating popup overlay or session scratchpad referencing this pane.
+        for c in self.clients.values_mut() {
+            if matches!(c.overlay, Some(Overlay::Popup { pane, .. }) if pane == pid) {
+                c.overlay = None;
+                self.dirty = true;
+            }
+        }
+        for s in &mut self.sessions {
+            if s.scratch == Some(pid) {
+                s.scratch = None;
+                self.drop_pane(pid);
+                self.dirty = true;
+                return;
+            }
+        }
         let Some((sid, wid)) = self.locate_pane(pid) else {
-            self.panes.remove(&pid);
+            self.drop_pane(pid);
             return;
         };
         let Some(session) = self.sessions.iter_mut().find(|s| s.id == sid) else { return };
@@ -1768,7 +1958,7 @@ impl Server {
             window.active = next;
             window.last = None;
         }
-        self.panes.remove(&pid);
+        self.drop_pane(pid);
         self.relayout(sid);
     }
 
@@ -1780,18 +1970,92 @@ impl Server {
             return;
         }
         let was_zoomed = window.zoomed;
-        if window.active != pid {
-            window.last = Some(window.active);
+        let prev = if window.active != pid {
+            let old = window.active;
+            window.last = Some(old);
             window.active = pid;
             window.zoomed = false;
+            Some(old)
+        } else {
+            None
+        };
+        if let Some(old) = prev {
+            if let Some(p) = self.panes.get(&old) {
+                p.send_focus(false);
+            }
         }
         if let Some(p) = self.panes.get_mut(&pid) {
             p.last_focus = stamp;
+            p.attention = false;
+            if prev.is_some() {
+                p.send_focus(true);
+            }
         }
         if was_zoomed && !self.sessions.iter().any(|s| s.id == sid && s.window().zoomed) {
             self.relayout(sid);
         }
         self.dirty = true;
+    }
+
+    /// Move the active pane of `src_sid` into window `(dest_sid, dest_wid)`.
+    fn join_pane_into(&mut self, cid: ClientId, src_sid: SessionId, dest_sid: SessionId, dest_wid: WindowId) {
+        let Some(src_s) = self.sessions.iter().find(|s| s.id == src_sid) else { return };
+        let src_wid = src_s.active;
+        if src_sid == dest_sid && src_wid == dest_wid {
+            return;
+        }
+        let pid = src_s.window().active;
+        // Remove `pid` from its source window without killing the pane.
+        let mut drop_src_window = false;
+        if let Some(s) = self.sessions.iter_mut().find(|s| s.id == src_sid) {
+            if let Some(w) = s.windows.iter_mut().find(|w| w.id == src_wid) {
+                if matches!(w.layout, Node::Leaf(id) if id == pid) {
+                    drop_src_window = true;
+                } else {
+                    w.layout.remove(pid);
+                    w.zoomed = false;
+                    if w.last == Some(pid) {
+                        w.last = None;
+                    }
+                    if w.active == pid {
+                        let panes = w.layout.panes();
+                        w.active = panes[0];
+                        w.last = None;
+                    }
+                }
+            }
+            if drop_src_window {
+                s.windows.retain(|w| w.id != src_wid);
+                if s.last == Some(src_wid) {
+                    s.last = None;
+                }
+                if s.active == src_wid {
+                    if let Some(first) = s.windows.first() {
+                        s.active = first.id;
+                    }
+                }
+            }
+        }
+        // Insert `pid` into the destination window.
+        if let Some(dest_s) = self.sessions.iter_mut().find(|s| s.id == dest_sid) {
+            if let Some(dest_w) = dest_s.windows.iter_mut().find(|w| w.id == dest_wid) {
+                let target_active = dest_w.active;
+                dest_w.layout.split(target_active, Axis::Horizontal, pid);
+                dest_w.zoomed = false;
+                dest_w.preset = None;
+                dest_w.last = Some(target_active);
+                dest_w.active = pid;
+            }
+            dest_s.select(dest_wid);
+        }
+        self.switch_client(cid, dest_sid);
+        // If source session became empty, remove it.
+        if self.sessions.iter().any(|s| s.id == src_sid && s.windows.is_empty()) {
+            self.remove_session(src_sid);
+        } else {
+            self.relayout(src_sid);
+        }
+        self.relayout(dest_sid);
     }
 
     fn active_pane(&self, sid: SessionId) -> Option<PaneId> {
@@ -1808,6 +2072,49 @@ impl Server {
         } else {
             vec![w.active]
         }
+    }
+
+    fn split_pane(
+        &mut self,
+        sid: SessionId,
+        wid: WindowId,
+        target: PaneId,
+        axis: Option<Axis>,
+        command: Option<Vec<String>>,
+        cwd: Option<PathBuf>,
+    ) -> Result<PaneId, String> {
+        let area = self.session_area(sid).ok_or("no such session")?;
+        let session = self.sessions.iter().find(|s| s.id == sid).ok_or("no such session")?;
+        let window = session.windows.iter().find(|w| w.id == wid).ok_or("no such window")?;
+        let pad = Pad::new(&self.config);
+        let rect = window.layout.geometry(window.layout_area(area, pad)).rect_of(target).unwrap_or(area);
+        let axis = axis.unwrap_or(if rect.width as u32 >= rect.height as u32 * 5 / 2 {
+            Axis::Horizontal
+        } else {
+            Axis::Vertical
+        });
+        let fits = match axis {
+            Axis::Horizontal => rect.width >= 5,
+            Axis::Vertical => rect.height >= 3,
+        };
+        if !fits {
+            return Err("pane too small to split".into());
+        }
+        let mut preview = window.layout.clone();
+        preview.split(target, axis, PaneId::MAX);
+        let size = preview.geometry(pane_area(area, pad, 2)).rect_of(PaneId::MAX).unwrap_or(rect);
+        let cwd =
+            cwd.or_else(|| if self.config.inherit_cwd { self.panes.get(&target).and_then(|p| p.cwd()) } else { None });
+        let pid = self.spawn_pane(sid, size.width, size.height, command, cwd)?;
+        let session = self.sessions.iter_mut().find(|s| s.id == sid).ok_or("no such session")?;
+        let window = session.windows.iter_mut().find(|w| w.id == wid).ok_or("no such window")?;
+        window.layout.split(target, axis, pid);
+        window.zoomed = false;
+        window.preset = None;
+        window.last = Some(target);
+        window.active = pid;
+        self.relayout(sid);
+        Ok(pid)
     }
 
     fn split(&mut self, cid: Option<ClientId>, sid: SessionId, axis: Option<Axis>) {
@@ -1879,6 +2186,207 @@ impl Server {
         self.dirty = true;
     }
 
+    fn notify(&mut self, pid: PaneId, title: Option<String>, body: String) {
+        let Some((sid, wid)) = self.locate_pane(pid) else { return };
+        let is_focused = self.sessions.iter().any(|s| s.id == sid && s.active == wid && s.window().active == pid);
+        if !is_focused {
+            if let Some(p) = self.panes.get_mut(&pid) {
+                p.attention = true;
+            }
+            if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                if s.active != wid {
+                    if let Some(w) = s.windows.iter_mut().find(|w| w.id == wid) {
+                        w.bell = true;
+                    }
+                }
+            }
+        }
+        let text = match title {
+            Some(t) if !body.is_empty() => format!("{t}: {body}"),
+            Some(t) => t,
+            None => body,
+        };
+        if !text.is_empty() {
+            let osc = format!("\x1b]9;{text}\x07");
+            for c in self.clients.values_mut().filter(|c| c.session == sid) {
+                c.pending.extend_from_slice(osc.as_bytes());
+                if !is_focused {
+                    c.message = Some((text.clone(), Instant::now() + MESSAGE_TIME * 2));
+                }
+            }
+        }
+    }
+
+    fn jump_to_attention(&mut self, cid: Option<ClientId>, current_sid: SessionId) {
+        // Look for any pane with attention=true or window with bell=true, preferring
+        // other windows/panes first.
+        let mut target: Option<(SessionId, WindowId, PaneId)> = None;
+        for s in &self.sessions {
+            for w in &s.windows {
+                for pid in w.layout.panes() {
+                    let attn = self.panes.get(&pid).is_some_and(|p| p.attention);
+                    if attn || w.bell {
+                        let is_current = s.id == current_sid && s.active == w.id && w.active == pid;
+                        if !is_current {
+                            target = Some((s.id, w.id, pid));
+                            break;
+                        }
+                    }
+                }
+                if target.is_some() {
+                    break;
+                }
+            }
+            if target.is_some() {
+                break;
+            }
+        }
+        let Some((sid, wid, pid)) = target else {
+            self.message(cid, "no panes need attention");
+            return;
+        };
+        if let Some(cid) = cid {
+            self.switch_client(cid, sid);
+        }
+        if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
+            s.select(wid);
+        }
+        self.focus_pane(sid, pid);
+        self.dirty = true;
+    }
+
+    fn open_popup(
+        &mut self,
+        cid: ClientId,
+        sid: SessionId,
+        title: String,
+        command: Option<Vec<String>>,
+        cwd: Option<PathBuf>,
+        keep_alive: bool,
+    ) -> Result<(), String> {
+        let Some((cols, rows)) = self.clients.get(&cid).map(|c| (c.cols, c.rows)) else {
+            return Err("no client".into());
+        };
+        let inner = crate::render::popup_inner_rect(cols, rows);
+        let pid = self.spawn_pane(sid, inner.width, inner.height, command, cwd)?;
+        if keep_alive {
+            if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                s.scratch = Some(pid);
+            }
+        }
+        let old = self.clients.get_mut(&cid).and_then(|c| {
+            let prev = c.overlay.take();
+            c.overlay = Some(Overlay::Popup { pane: pid, title, keep_alive });
+            c.prefix = None;
+            match prev {
+                Some(Overlay::Popup { pane: old, keep_alive: false, .. }) => Some(old),
+                _ => None,
+            }
+        });
+        if let Some(old) = old {
+            self.drop_pane(old);
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn toggle_popup(&mut self, cid: ClientId, sid: SessionId) {
+        let existing = self.clients.get(&cid).and_then(|c| match &c.overlay {
+            Some(Overlay::Popup { pane, keep_alive, .. }) => Some((*pane, *keep_alive)),
+            _ => None,
+        });
+        if let Some((pid, keep_alive)) = existing {
+            if let Some(c) = self.clients.get_mut(&cid) {
+                c.overlay = None;
+                c.prefix = None;
+            }
+            if !keep_alive {
+                self.drop_pane(pid);
+            }
+            self.dirty = true;
+            return;
+        }
+        let existing_scratch = self
+            .sessions
+            .iter()
+            .find(|s| s.id == sid)
+            .and_then(|s| s.scratch)
+            .filter(|pid| self.panes.contains_key(pid));
+        if let Some(pid) = existing_scratch {
+            if let Some(c) = self.clients.get_mut(&cid) {
+                let inner = crate::render::popup_inner_rect(c.cols, c.rows);
+                if let Some(p) = self.panes.get_mut(&pid) {
+                    p.resize(inner.width, inner.height);
+                }
+                c.overlay = Some(Overlay::Popup { pane: pid, title: "Scratchpad".into(), keep_alive: true });
+                c.prefix = None;
+            }
+            self.dirty = true;
+            return;
+        }
+        let cwd = if self.config.inherit_cwd {
+            self.active_pane(sid).and_then(|p| self.panes.get(&p)).and_then(|p| p.cwd())
+        } else {
+            None
+        };
+        if let Err(e) = self.open_popup(cid, sid, "Scratchpad".into(), None, cwd, true) {
+            self.message(Some(cid), e);
+        }
+    }
+
+    fn popup_key(&mut self, cid: ClientId, sid: SessionId, pid: PaneId, keep_alive: bool, key: Key) {
+        let now = Instant::now();
+        let armed = self.clients.get_mut(&cid).and_then(|c| c.prefix.take());
+        if armed.is_some() {
+            if key.code == KeyCode::Esc && key.mods == 0 {
+                return;
+            }
+            if key == self.config.prefix {
+                if let Some(p) = self.panes.get_mut(&pid) {
+                    p.send_key(self.config.prefix);
+                }
+                return;
+            }
+            match keys::lookup(&self.config.prefix_table, key).cloned() {
+                Some(Action::TogglePopup) => {
+                    self.toggle_popup(cid, sid);
+                    return;
+                }
+                Some(Action::KillPane) => {
+                    if let Some(c) = self.clients.get_mut(&cid) {
+                        c.overlay = None;
+                    }
+                    if keep_alive {
+                        if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                            if s.scratch == Some(pid) {
+                                s.scratch = None;
+                            }
+                        }
+                    }
+                    self.drop_pane(pid);
+                    return;
+                }
+                Some(Action::Detach) => {
+                    self.drop_client(cid, "[detached]".into());
+                    return;
+                }
+                _ => return,
+            }
+        }
+        if key == self.config.prefix {
+            if let Some(c) = self.clients.get_mut(&cid) {
+                c.prefix = Some(Prefix { since: now, repeat_until: None, shown: false });
+            }
+            return;
+        }
+        if key.mods & SUPER != 0 {
+            return;
+        }
+        if let Some(p) = self.panes.get_mut(&pid) {
+            p.send_key(key);
+        }
+    }
+
     fn bell(&mut self, pid: PaneId) {
         let Some((sid, wid)) = self.locate_pane(pid) else { return };
         let Some(session) = self.sessions.iter_mut().find(|s| s.id == sid) else { return };
@@ -1914,6 +2422,10 @@ impl Server {
             return;
         }
 
+        if let Some(Overlay::Popup { pane, keep_alive, .. }) = client.overlay {
+            self.popup_key(cid, sid, pane, keep_alive, key);
+            return;
+        }
         if client.overlay.is_some() {
             self.overlay_key(cid, key);
             return;
@@ -2006,6 +2518,13 @@ impl Server {
                 p.refilter();
                 return;
             }
+            Some(Overlay::Popup { pane, .. }) => {
+                let pid = *pane;
+                if let Some(p) = self.panes.get_mut(&pid) {
+                    p.send_paste(&text);
+                }
+                return;
+            }
             Some(_) => return,
             None => {}
         }
@@ -2087,6 +2606,12 @@ impl Server {
                 if let Some(t) = text {
                     self.set_clipboard(t, Some(cid));
                 }
+            }
+            Char('[') if !ctrl => {
+                pane.copy_prev_prompt();
+            }
+            Char(']') if !ctrl => {
+                pane.copy_next_prompt();
             }
             Char('a') if ctrl => pane.select_all(),
             Char('l') if ctrl => pane.toggle_selection(SelectionType::Lines),
@@ -2248,6 +2773,29 @@ impl Server {
                     }
                 }
             }
+            Overlay::Popup { .. } => {}
+            Overlay::Hints(hints) => {
+                if cancel {
+                    keep = false;
+                } else if key.code == Backspace && plain {
+                    hints.typed.pop();
+                } else if let Char(c) = key.code {
+                    if plain && c.is_ascii_alphabetic() {
+                        hints.typed.push(c.to_ascii_lowercase());
+                        if let Some(item) = hints.items.iter().find(|i| i.key == hints.typed) {
+                            let text = item.text.clone();
+                            self.set_clipboard(text, Some(cid));
+                            keep = false;
+                        } else if !hints.items.iter().any(|i| i.key.starts_with(&hints.typed)) {
+                            keep = false;
+                        }
+                    } else {
+                        keep = false;
+                    }
+                } else {
+                    keep = false;
+                }
+            }
         }
         if keep {
             if let Some(c) = self.clients.get_mut(&cid) {
@@ -2278,6 +2826,9 @@ impl Server {
                         session.select(w);
                     }
                     self.focus_pane(s, p);
+                }
+                Target::JoinPane(dest_s, dest_w) => {
+                    self.join_pane_into(cid, sid, dest_s, dest_w);
                 }
                 Target::Action(a) => self.run_action(Some(cid), sid, a),
             }
@@ -2816,7 +3367,43 @@ impl Server {
                 s.select(new_wid);
                 self.relayout(sid);
             }
+            Action::JoinPane => {
+                let cur_wid = self.sessions[sidx].active;
+                let mut items = Vec::new();
+                for s in &self.sessions {
+                    for (i, w) in s.windows.iter().enumerate() {
+                        if s.id == sid && w.id == cur_wid {
+                            continue;
+                        }
+                        let title = window_title(w, &self.panes);
+                        let label = if s.id == sid {
+                            format!("{}: {title}", i + 1)
+                        } else {
+                            format!("{} / {}: {title}", s.name, i + 1)
+                        };
+                        let detail =
+                            format!("{} pane{}", w.layout.count(), if w.layout.count() == 1 { "" } else { "s" });
+                        items.push(PickItem {
+                            label,
+                            detail,
+                            indent: 0,
+                            current: false,
+                            target: Target::JoinPane(s.id, w.id),
+                        });
+                    }
+                }
+                if items.is_empty() {
+                    self.message(cid, "no other window to move this pane into");
+                } else {
+                    set_overlay(self, Overlay::Picker(Picker::new("Move pane to window", items)));
+                }
+            }
             Action::DisplayPanes => set_overlay(self, Overlay::PaneNumbers),
+            Action::TogglePopup => {
+                if let Some(cid) = cid {
+                    self.toggle_popup(cid, sid);
+                }
+            }
             Action::ToggleSync => {
                 let w = self.sessions[sidx].window_mut();
                 w.sync = !w.sync;
@@ -2892,6 +3479,11 @@ impl Server {
                 let picker = self.build_sessions(sid);
                 set_overlay(self, Overlay::Picker(picker));
             }
+            Action::NextAttention => self.jump_to_attention(cid, sid),
+            Action::SaveSessions => match self.save_sessions_now() {
+                Ok(n) => self.message(cid, format!("saved {n} session{}", if n == 1 { "" } else { "s" })),
+                Err(e) => self.message(cid, e),
+            },
             Action::RestoreSessions => {
                 if let Some(cid) = cid {
                     self.offer_restore(cid, true);
@@ -2917,6 +3509,31 @@ impl Server {
                             c.message = Some((hint.into(), Instant::now() + MESSAGE_TIME * 2));
                         }
                     }
+                }
+            }
+            Action::CopyLastOutput => {
+                let text = self.panes.get(&active).map(|p| p.last_output.clone()).unwrap_or_default();
+                if text.is_empty() {
+                    self.message(cid, "no command output to copy");
+                } else {
+                    self.set_clipboard(text, cid);
+                }
+            }
+            Action::QuickSelect => {
+                let geom = self.sessions[sidx].window().geometry(area, Pad::new(&self.config));
+                let mut rows = Vec::new();
+                for (pid, rect) in geom.panes {
+                    if let Some(p) = self.panes.get(&pid) {
+                        for (dy, line) in p.visible_lines().into_iter().enumerate() {
+                            rows.push((rect.x, rect.y + dy as u16, line));
+                        }
+                    }
+                }
+                let items = crate::overlay::scan_quick_hints(&rows);
+                if items.is_empty() {
+                    self.message(cid, "nothing to quick-select on screen");
+                } else {
+                    set_overlay(self, Overlay::Hints(crate::overlay::HintsOverlay { items, typed: String::new() }));
                 }
             }
             Action::Paste => {

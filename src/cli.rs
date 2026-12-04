@@ -19,7 +19,8 @@ USAGE
                                 its own unless -S is given (for nerdfleet)
   nerdmux ls                       list sessions
   nerdmux kill-session -t NAME     end a session and everything in it
-  nerdmux kill-server              end every session
+  nerdmux kill-server [--save]     end every session (--save keeps them to restore)
+  nerdmux save                     save all running sessions for later restore
   nerdmux restore                  bring back sessions saved before a crash
                                 or reboot
   nerdmux action [-t NAME] ACTION  run an action in a session, e.g.
@@ -28,6 +29,14 @@ USAGE
                                 open a window in a session (the current
                                 one inside nerdmux); --reuse switches to
                                 the window called WINDOW if there is one
+  nerdmux popup [-t NAME] [-T TITLE] [-- COMMAND...]
+                                open a floating popup pane (or toggle the
+                                scratchpad when no command is given)
+  nerdmux split [-t TARGET|-p PANE] [--right|--down] [-- COMMAND...]
+                                split a pane and print the new pane id
+  nerdmux save-layout [-t NAME] LAYOUT
+                                save a session as a reusable layout template
+  nerdmux up [-d] LAYOUT        start (or attach to) a saved layout template
   nerdmux run [-t NAME] [-n WINDOW] [--timeout SECS] -- COMMAND...
                                 run a command in a new window, wait for it, and
                                 print its output and exit with its code; 124
@@ -220,7 +229,16 @@ pub fn main() {
             Some(target) => Request::KillSession { target },
             None => fail("kill-session needs a session name"),
         },
-        "kill-server" => Request::KillServer,
+        "kill-server" => {
+            if rest.iter().any(|a| a == "--save" || a == "-s") {
+                Request::KillServerSave
+            } else if let Some(other) = rest.first() {
+                fail(&format!("unknown option {other}"));
+            } else {
+                Request::KillServer
+            }
+        }
+        "save" => Request::Save,
         // Inside nerdmux the current client shows the saved sessions.
         "restore" if std::env::var_os("NERDMUX").is_some_and(|v| !v.is_empty()) => {
             let pane = std::env::var("NERDMUX_PANE").ok().and_then(|p| p.parse().ok());
@@ -330,6 +348,70 @@ pub fn main() {
             Request::Capture { target, pane, lines }
         }
         "panes" | "list-panes" => Request::Panes { target: named(&["-t"], &rest) },
+        "popup" => {
+            let (mut target, mut title, mut command) = (None, None, Vec::new());
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "-t" => target = Some(it.next().cloned().unwrap_or_else(|| fail("-t needs a name"))),
+                    "-T" | "--title" => title = Some(it.next().cloned().unwrap_or_else(|| fail("-T needs a title"))),
+                    "--" => {
+                        command = it.cloned().collect();
+                        break;
+                    }
+                    other => fail(&format!("unexpected argument {other}; put commands after --")),
+                }
+            }
+            let pane = std::env::var("NERDMUX_PANE").ok().and_then(|p| p.parse().ok());
+            Request::Popup { target, pane, title, command }
+        }
+        "split" | "split-window" => {
+            let (mut target, mut pane, mut axis, mut command) = (None, None, 0u8, Vec::new());
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "-t" => target = Some(it.next().cloned().unwrap_or_else(|| fail("-t needs a target"))),
+                    "-p" | "--pane" => pane = Some(pane_arg(it.next())),
+                    "-h" | "--right" => axis = 1,
+                    "-v" | "--down" => axis = 2,
+                    "--" => {
+                        command = it.cloned().collect();
+                        break;
+                    }
+                    other => fail(&format!("unexpected argument {other}; put commands after --")),
+                }
+            }
+            let pane = pane.or_else(|| current_pane(target.is_some()));
+            Request::Split { target, pane, axis, command }
+        }
+        "save-layout" => {
+            let (mut target, mut name) = (None, None);
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "-t" => target = Some(it.next().cloned().unwrap_or_else(|| fail("-t needs a session name"))),
+                    other if other.starts_with('-') => fail(&format!("unknown option {other}")),
+                    other if name.is_none() => name = Some(other.to_string()),
+                    other => fail(&format!("unexpected argument {other}")),
+                }
+            }
+            let name = name.unwrap_or_else(|| fail("save-layout needs a layout name"));
+            let pane = current_pane(target.is_some());
+            Request::SaveLayout { target, pane, name }
+        }
+        "up" => {
+            let (mut detached, mut name) = (false, None);
+            for a in &rest {
+                match a.as_str() {
+                    "-d" | "--detached" => detached = true,
+                    other if other.starts_with('-') => fail(&format!("unknown option {other}")),
+                    other if name.is_none() => name = Some(other.to_string()),
+                    other => fail(&format!("unexpected argument {other}")),
+                }
+            }
+            let name = name.unwrap_or_else(|| fail("up needs a layout name"));
+            Request::Up { name, detached }
+        }
         other => fail(&format!("unknown command {other:?}")),
     };
 

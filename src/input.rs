@@ -63,10 +63,21 @@ pub fn encode_key(key: Key, mode: TermMode) -> Vec<u8> {
             }
         }
         KeyCode::Enter => {
-            if alt {
-                out.push(0x1b);
+            let kitty = mode.intersects(TermMode::DISAMBIGUATE_ESC_CODES | TermMode::REPORT_ALL_KEYS_AS_ESC);
+            if mods != 0 && kitty {
+                out.extend_from_slice(format!("\x1b[13;{}u", mod_param(mods)).as_bytes());
+            } else if mods == SHIFT {
+                if mode.contains(TermMode::BRACKETED_PASTE) {
+                    out.extend_from_slice(b"\x1b[200~\n\x1b[201~");
+                } else {
+                    out.extend_from_slice(b"\x1b\r");
+                }
+            } else {
+                if alt {
+                    out.push(0x1b);
+                }
+                out.push(b'\r');
             }
-            out.push(b'\r');
         }
         KeyCode::Tab => {
             if mods & SHIFT != 0 {
@@ -226,6 +237,16 @@ mod tests {
         assert_eq!(enc(Key::plain(KeyCode::Backspace)), [0x7f]);
         assert_eq!(enc(Key::new(KeyCode::Backspace, ALT)), [0x1b, 0x7f]);
         assert_eq!(enc(Key::plain(KeyCode::BackTab)), b"\x1b[Z");
+    }
+
+    #[test]
+    fn shift_enter_inserts_newline_instead_of_submitting() {
+        let shift_enter = Key::new(KeyCode::Enter, SHIFT);
+        assert_eq!(encode_key(shift_enter, TermMode::DISAMBIGUATE_ESC_CODES), b"\x1b[13;2u");
+        assert_eq!(encode_key(Key::new(KeyCode::Enter, CTRL), TermMode::DISAMBIGUATE_ESC_CODES), b"\x1b[13;5u");
+        assert_eq!(encode_key(shift_enter, TermMode::BRACKETED_PASTE), b"\x1b[200~\n\x1b[201~");
+        assert_eq!(encode_key(shift_enter, TermMode::empty()), b"\x1b\r");
+        assert_eq!(encode_key(Key::plain(KeyCode::Enter), TermMode::DISAMBIGUATE_ESC_CODES), b"\r");
     }
 
     #[test]

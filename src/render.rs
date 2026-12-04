@@ -626,6 +626,9 @@ fn draw_status(buf: &mut Buffer, y: u16, cols: u16, info: &StatusInfo, tabs: &mu
     if active_pane.is_some_and(|p| p.in_copy_mode()) {
         right.push((" COPY ".into(), badge(theme, theme.green)));
     }
+    if let Some(pct) = active_pane.and_then(|p| p.progress) {
+        right.push((format!(" {pct}% "), badge(theme, theme.cyan)));
+    }
     if window.sync {
         right.push((" ALL PANES ".into(), badge(theme, theme.red)));
     }
@@ -660,17 +663,36 @@ fn draw_status(buf: &mut Buffer, y: u16, cols: u16, info: &StatusInfo, tabs: &mu
     let mut x = put(buf, 0, y, &name, right_start, base.fg(theme.accent).add_modifier(Modifier::BOLD));
     x = put(buf, x, y, "│ ", right_start, base.fg(theme.border));
 
-    let labels: Vec<(String, String)> = info
+    let window_status = |w: &crate::server::Window| -> Option<crate::status::ProgramStatus> {
+        w.layout
+            .panes()
+            .into_iter()
+            .filter_map(|pid| info.panes.get(&pid).and_then(|p| p.program_status))
+            .max_by_key(|s| s.priority())
+    };
+    let window_attention = |w: &crate::server::Window| -> bool {
+        w.bell || w.layout.panes().into_iter().any(|pid| info.panes.get(&pid).is_some_and(|p| p.attention))
+    };
+    let labels: Vec<(String, String, Option<crate::status::ProgramStatus>, bool)> = info
         .session
         .windows
         .iter()
         .enumerate()
         .map(|(i, w)| {
             let title = truncate(&window_title(w, info.panes), 20);
-            (format!(" {} ", i + 1), format!("{title}{} ", if w.bell { " !" } else { "" }))
+            let st = window_status(w);
+            let attn = window_attention(w);
+            let suffix = if let Some(s) = st.filter(|s| *s != crate::status::ProgramStatus::Idle) {
+                s.symbol()
+            } else if attn {
+                " !"
+            } else {
+                ""
+            };
+            (format!(" {} ", i + 1), format!("{title}{suffix} "), st, attn)
         })
         .collect();
-    let widths: Vec<u16> = labels.iter().map(|(a, b)| text_width(a) + text_width(b)).collect();
+    let widths: Vec<u16> = labels.iter().map(|(a, b, _, _)| text_width(a) + text_width(b)).collect();
     let active_index = info.session.active_index();
     let room = right_start.saturating_sub(x + 1);
     // Scroll the tab strip so the active window is always visible.
@@ -687,14 +709,22 @@ fn draw_status(buf: &mut Buffer, y: u16, cols: u16, info: &StatusInfo, tabs: &mu
             break;
         }
         let start = x;
-        let (num, title) = &labels[i];
+        let (num, title, st, attn) = &labels[i];
         if i == active_index {
             let style = badge(theme, theme.accent);
             x = put(buf, x, y, num, right_start, style);
             x = put(buf, x, y, title, right_start, style);
         } else {
             x = put(buf, x, y, num, right_start, base.fg(theme.cyan));
-            let style = if w.bell { base.fg(theme.red).add_modifier(Modifier::BOLD) } else { base };
+            let style = if *attn {
+                base.fg(theme.red).add_modifier(Modifier::BOLD)
+            } else {
+                match st {
+                    Some(crate::status::ProgramStatus::Working) => base.fg(theme.cyan),
+                    Some(crate::status::ProgramStatus::Done) => base.fg(theme.green),
+                    _ => base,
+                }
+            };
             x = put(buf, x, y, title, right_start, style);
         }
         tabs.push((start, x, w.id));
@@ -1257,6 +1287,50 @@ fn draw_prompt(buf: &mut Buffer, cols: u16, rows: u16, prompt: &Prompt, theme: &
     Some((x.min(limit.saturating_sub(1)), inner.y))
 }
 
+/// Outer rectangle of a floating popup pane on a `cols` × `rows` terminal.
+pub fn popup_outer_rect(cols: u16, rows: u16) -> Rect {
+    let w = ((cols as u32 * 82 / 100) as u16).max(20).min(cols.saturating_sub(2)).max(cols.min(4));
+    let h = ((rows as u32 * 78 / 100) as u16).max(8).min(rows.saturating_sub(2)).max(rows.min(3));
+    centered(cols, rows, w, h, true)
+}
+
+/// Inner terminal area inside a floating popup pane.
+pub fn popup_inner_rect(cols: u16, rows: u16) -> Rect {
+    let outer = popup_outer_rect(cols, rows);
+    Rect::new(
+        outer.x.saturating_add(1),
+        outer.y.saturating_add(1),
+        outer.width.saturating_sub(2).max(2),
+        outer.height.saturating_sub(2).max(1),
+    )
+}
+
+fn draw_popup_pane(
+    buf: &mut Buffer,
+    links: &mut [Option<Hyperlink>],
+    pane: &mut Pane,
+    title: &str,
+    keep_alive: bool,
+    config: &Config,
+) -> Option<(u16, u16, u8)> {
+    let theme = &config.theme;
+    let outer = popup_outer_rect(buf.area.width, buf.area.height);
+    let hint = if keep_alive {
+        format!("{} o hide", keys::key_label(config.prefix))
+    } else {
+        format!("{} o close", keys::key_label(config.prefix))
+    };
+    let inner = popup(buf, outer, title, &hint, theme.accent, theme);
+    if inner.width == 0 || inner.height == 0 {
+        return None;
+    }
+    if theme.own_palette {
+        fill(buf, inner.intersection(buf.area), Style::default().fg(theme.fg).bg(theme.bg));
+    }
+    draw_pane(buf, links, inner, pane, theme, true, false);
+    pane.cursor().map(|c| (inner.x + c.col, inner.y + c.row, c.style))
+}
+
 fn draw_confirm(buf: &mut Buffer, cols: u16, rows: u16, confirm: &Confirm, theme: &Theme) {
     let hint = "y or Enter: yes     any other key: no";
     let width = (text_width(&confirm.text).max(text_width(hint)) + 6).min(cols.saturating_sub(2));
@@ -1481,6 +1555,24 @@ fn compose(client: &mut Client, session: &Session, panes: &mut HashMap<PaneId, P
         }
         Some(Overlay::Arrange) => {
             draw_arrange_hint(&mut buf, bounds, theme);
+            cursor = None;
+        }
+        Some(Overlay::Popup { pane: pid, title, keep_alive }) => {
+            if let Some(p) = panes.get_mut(pid) {
+                cursor = draw_popup_pane(&mut buf, &mut links, p, title, *keep_alive, config);
+            } else {
+                cursor = None;
+            }
+        }
+        Some(Overlay::Hints(hints)) => {
+            for item in &hints.items {
+                if let Some(rem) = item.key.strip_prefix(&hints.typed) {
+                    if item.y < rows && item.x < cols {
+                        let label = format!(" {rem} ");
+                        put(&mut buf, item.x, item.y, &label, cols, badge(theme, theme.magenta));
+                    }
+                }
+            }
             cursor = None;
         }
         None => {}

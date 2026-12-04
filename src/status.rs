@@ -58,6 +58,248 @@ impl Scanner {
     }
 }
 
+/// Program / agent lifecycle state reported via OSC 7501 (Program Status Protocol).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgramStatus {
+    Idle,
+    Working,
+    Blocked,
+    Done,
+    Error,
+}
+
+impl ProgramStatus {
+    /// Higher-priority statuses win when a window has multiple panes.
+    pub fn priority(self) -> u8 {
+        match self {
+            ProgramStatus::Idle => 0,
+            ProgramStatus::Done => 1,
+            ProgramStatus::Working => 2,
+            ProgramStatus::Error => 3,
+            ProgramStatus::Blocked => 4,
+        }
+    }
+
+    pub fn needs_attention(self) -> bool {
+        matches!(self, ProgramStatus::Blocked | ProgramStatus::Error)
+    }
+
+    pub fn symbol(self) -> &'static str {
+        match self {
+            ProgramStatus::Idle => "",
+            ProgramStatus::Working => " ●",
+            ProgramStatus::Blocked => " ?",
+            ProgramStatus::Done => " ✓",
+            ProgramStatus::Error => " ✗",
+        }
+    }
+}
+
+/// Shell-integration & agent OSC events parsed from a pane's output stream:
+/// - `OSC 133;A/B/C/D`: semantic prompt / command lifecycle marks
+/// - `OSC 7;file://host/path`: current working directory
+/// - `OSC 7501;<state>`: Program Status Protocol (idle/working/blocked/done/error)
+/// - `OSC 9;4;<state>[;<pct>]`: progress indicator
+/// - `OSC 9;<msg>`, `OSC 777;notify;<title>;<body>`, `OSC 99;...;<body>`: notifications
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OscEvent {
+    PromptStart,
+    PromptEnd,
+    CommandStart,
+    CommandDone(Option<i32>),
+    Cwd(std::path::PathBuf),
+    ProgramStatus(Option<ProgramStatus>),
+    Progress(Option<u8>),
+    Notify { title: Option<String>, body: String },
+}
+
+/// Finds `OSC 133` and `OSC 7` sequences in a program's output, even when
+/// split across reads. Supports both BEL (`0x07`) and ST (`ESC \`) terminators.
+#[derive(Default)]
+pub struct OscScanner {
+    state: OscState,
+    buf: Vec<u8>,
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum OscState {
+    #[default]
+    Text,
+    Esc,
+    /// Inside `ESC ] ...`
+    Body,
+    /// Saw `ESC` inside body, waiting for `\`
+    BodyEsc,
+}
+
+/// Cap on OSC payload length we inspect (CWD paths and 133 marks are short).
+const MAX_OSC_BYTES: usize = 4096;
+
+impl OscScanner {
+    pub fn push(&mut self, b: u8) -> Option<OscEvent> {
+        const ESC: u8 = 0x1b;
+        const BEL: u8 = 0x07;
+        match (self.state, b) {
+            (OscState::Body, BEL) => {
+                self.state = OscState::Text;
+                let data = std::mem::take(&mut self.buf);
+                return parse_osc(&data);
+            }
+            (OscState::Body, ESC) => {
+                self.state = OscState::BodyEsc;
+            }
+            (OscState::BodyEsc, b'\\') => {
+                self.state = OscState::Text;
+                let data = std::mem::take(&mut self.buf);
+                return parse_osc(&data);
+            }
+            (OscState::BodyEsc, b']') => {
+                self.buf.clear();
+                self.state = OscState::Body;
+            }
+            (OscState::BodyEsc, ESC) => {
+                self.buf.clear();
+                self.state = OscState::Esc;
+            }
+            (OscState::BodyEsc, _) => {
+                self.buf.clear();
+                self.state = OscState::Text;
+            }
+            (_, ESC) => {
+                self.buf.clear();
+                self.state = OscState::Esc;
+            }
+            (OscState::Esc, b']') => {
+                self.buf.clear();
+                self.state = OscState::Body;
+            }
+            (OscState::Body, byte) => {
+                if self.buf.len() < MAX_OSC_BYTES {
+                    self.buf.push(byte);
+                } else {
+                    self.buf.clear();
+                    self.state = OscState::Text;
+                }
+            }
+            _ => {
+                self.state = OscState::Text;
+            }
+        }
+        None
+    }
+}
+
+fn parse_osc(data: &[u8]) -> Option<OscEvent> {
+    let text = std::str::from_utf8(data).ok()?;
+    let (code, rest) = text.split_once(';')?;
+    match code {
+        "133" => {
+            let mut parts = rest.split(';');
+            match parts.next()? {
+                "A" => Some(OscEvent::PromptStart),
+                "B" => Some(OscEvent::PromptEnd),
+                "C" => Some(OscEvent::CommandStart),
+                "D" => Some(OscEvent::CommandDone(parts.next().and_then(|s| s.parse().ok()))),
+                _ => None,
+            }
+        }
+        "7" => parse_osc7_cwd(rest).map(OscEvent::Cwd),
+        "7501" => parse_osc7501(rest),
+        "9" => parse_osc9(rest),
+        "777" => parse_osc777(rest),
+        "99" => parse_osc99(rest),
+        _ => None,
+    }
+}
+
+fn parse_osc7501(rest: &str) -> Option<OscEvent> {
+    // Supports both simple `OSC 7501;working` and key=value forms like `OSC 7501;state=blocked;...`.
+    let first = rest.split(';').next()?.trim();
+    let state = first.strip_prefix("state=").unwrap_or(first).to_ascii_lowercase();
+    let parsed = match state.as_str() {
+        "" | "clear" | "none" | "reset" => None,
+        "idle" => Some(ProgramStatus::Idle),
+        "working" | "running" | "busy" | "active" => Some(ProgramStatus::Working),
+        "blocked" | "waiting" | "input" | "needs_input" | "attention" => Some(ProgramStatus::Blocked),
+        "done" | "completed" | "finished" | "success" => Some(ProgramStatus::Done),
+        "error" | "failed" => Some(ProgramStatus::Error),
+        _ => return None,
+    };
+    Some(OscEvent::ProgramStatus(parsed))
+}
+
+fn parse_osc9(rest: &str) -> Option<OscEvent> {
+    if let Some(prog) = rest.strip_prefix("4;") {
+        let mut parts = prog.split(';');
+        let state = parts.next()?.trim();
+        let pct = parts.next().and_then(|p| p.trim().parse::<u8>().ok()).map(|n| n.min(100));
+        return match state {
+            "0" => Some(OscEvent::Progress(None)),
+            "1" | "2" | "4" => Some(OscEvent::Progress(Some(pct.unwrap_or(0)))),
+            "3" => Some(OscEvent::ProgramStatus(Some(ProgramStatus::Working))),
+            _ => None,
+        };
+    }
+    let body = sanitize_notify(rest);
+    (!body.is_empty()).then_some(OscEvent::Notify { title: None, body })
+}
+
+fn parse_osc777(rest: &str) -> Option<OscEvent> {
+    let payload = rest.strip_prefix("notify;")?;
+    let (title, body) = payload.split_once(';')?;
+    let title = sanitize_notify(title);
+    let body = sanitize_notify(body);
+    if title.is_empty() && body.is_empty() {
+        return None;
+    }
+    Some(OscEvent::Notify { title: (!title.is_empty()).then_some(title), body })
+}
+
+fn parse_osc99(rest: &str) -> Option<OscEvent> {
+    let (_, body) = rest.split_once(';')?;
+    let body = sanitize_notify(body);
+    (!body.is_empty()).then_some(OscEvent::Notify { title: None, body })
+}
+
+fn sanitize_notify(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).take(200).collect::<String>().trim().to_string()
+}
+
+fn parse_osc7_cwd(uri: &str) -> Option<std::path::PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let path_start = rest.find('/')?;
+    let raw = &rest[path_start..];
+    let decoded = percent_decode(raw);
+    (!decoded.is_empty()).then(|| std::path::PathBuf::from(decoded))
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// The answer to `request`, given the attributes text is written with now.
 pub fn reply(request: &[u8], template: &Cell) -> Vec<u8> {
     match request {
@@ -148,5 +390,40 @@ mod tests {
         cell.set_underline_color(Some(Color::Spec(Rgb { r: 255, g: 0, b: 0 })));
         assert_eq!(reply(b"m", &cell), b"\x1bP1$r0;1;4:3;7;91;48:5:236;58:2::255:0:0m\x1b\\");
         assert_eq!(reply(b"\"p", &cell), b"\x1bP0$r\x1b\\");
+    }
+
+    #[test]
+    fn parses_osc_133_and_osc_7_even_when_split() {
+        let mut s = OscScanner::default();
+        let mut feed = |bytes: &[u8]| bytes.iter().filter_map(|b| s.push(*b)).collect::<Vec<_>>();
+        assert_eq!(feed(b"hi\x1b]133;A\x07\x1b]133;B\x1b\\"), vec![OscEvent::PromptStart, OscEvent::PromptEnd]);
+        assert!(feed(b"\x1b]133;D;").is_empty());
+        assert_eq!(feed(b"42\x07"), vec![OscEvent::CommandDone(Some(42))]);
+        assert_eq!(
+            feed(b"\x1b]7;file://myhost/home/pk/my%20repo\x07"),
+            vec![OscEvent::Cwd(std::path::PathBuf::from("/home/pk/my repo"))]
+        );
+        assert_eq!(feed(b"\x1b]133;C\x07"), vec![OscEvent::CommandStart]);
+    }
+
+    #[test]
+    fn parses_osc_7501_progress_and_notifications() {
+        let mut s = OscScanner::default();
+        let mut feed = |bytes: &[u8]| bytes.iter().filter_map(|b| s.push(*b)).collect::<Vec<_>>();
+        assert_eq!(feed(b"\x1b]7501;working\x07"), vec![OscEvent::ProgramStatus(Some(ProgramStatus::Working))]);
+        assert_eq!(feed(b"\x1b]7501;state=blocked\x1b\\"), vec![OscEvent::ProgramStatus(Some(ProgramStatus::Blocked))]);
+        assert_eq!(feed(b"\x1b]7501;done\x07"), vec![OscEvent::ProgramStatus(Some(ProgramStatus::Done))]);
+        assert_eq!(feed(b"\x1b]7501;clear\x07"), vec![OscEvent::ProgramStatus(None)]);
+        assert_eq!(feed(b"\x1b]9;4;1;65\x07"), vec![OscEvent::Progress(Some(65))]);
+        assert_eq!(feed(b"\x1b]9;4;0\x07"), vec![OscEvent::Progress(None)]);
+        assert_eq!(
+            feed(b"\x1b]9;build finished\x07"),
+            vec![OscEvent::Notify { title: None, body: "build finished".into() }]
+        );
+        assert_eq!(
+            feed(b"\x1b]777;notify;Agent;Needs approval\x07"),
+            vec![OscEvent::Notify { title: Some("Agent".into()), body: "Needs approval".into() }]
+        );
+        assert_eq!(feed(b"\x1b]99;i=1:d=0;hello\x1b\\"), vec![OscEvent::Notify { title: None, body: "hello".into() }]);
     }
 }
