@@ -2593,8 +2593,8 @@ impl Server {
             End if ctrl => Some(Move::Bottom),
             Home => Some(Move::Step(ViMotion::First)),
             End => Some(Move::Step(ViMotion::Last)),
-            PageUp => Some(Move::Page(page)),
-            PageDown => Some(Move::Page(-page)),
+            PageUp if !ctrl => Some(Move::Page(page)),
+            PageDown if !ctrl => Some(Move::Page(-page)),
             _ => None,
         };
         if let Some(movement) = movement {
@@ -2628,6 +2628,12 @@ impl Server {
                 if let Some(t) = text {
                     self.set_clipboard(t, Some(cid));
                 }
+            }
+            PageUp if ctrl => {
+                pane.copy_prev_prompt();
+            }
+            PageDown if ctrl => {
+                pane.copy_next_prompt();
             }
             Char('[') if !ctrl => {
                 pane.copy_prev_prompt();
@@ -2698,6 +2704,9 @@ impl Server {
                 p.filtering = false;
                 p.query.clear();
                 p.refilter();
+            }
+            Overlay::Picker(p) if p.manage && !p.filtering && ctrl && key.code == Char('f') => {
+                p.filtering = true;
             }
             Overlay::Picker(p) if p.manage && !p.filtering && matches!(key.code, Char(_)) && plain => {
                 let Char(ch) = key.code else { unreachable!() };

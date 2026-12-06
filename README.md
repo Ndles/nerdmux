@@ -24,7 +24,7 @@ Releases carry one static binary per platform: `x86_64-unknown-linux-musl`, `aar
 `aarch64-apple-darwin` (Apple Silicon).
 
 ```sh
-v=v0.2.0
+v=v0.2.1
 t=x86_64-unknown-linux-musl     # or aarch64-unknown-linux-musl, aarch64-apple-darwin
 curl -fLO https://github.com/Ndles/nerdmux/releases/download/$v/nerdmux-$v-$t.tar.gz
 curl -fLO https://github.com/Ndles/nerdmux/releases/download/$v/nerdmux-$v-$t.tar.gz.sha256
@@ -63,10 +63,10 @@ nerdmux                # attach to your last session, or start the first one
 | go to the session above/below  | `Alt+Shift+↑` `Alt+Shift+↓`             |
 | anything else                  | `Alt+Space`, then a key (a panel lists them) |
 | open a new window (tab)        | `Alt+Space t`                           |
-| toggle floating scratchpad     | `Alt+Space o`                           |
-| quick-select URL, path or SHA  | `Alt+Space u`                           |
-| copy last command output       | `Alt+Space y`                           |
-| move pane to another window    | `Alt+Space j`                           |
+| toggle floating scratchpad     | `Alt+Space Space`                       |
+| quick-select URL, path or SHA  | `Alt+Space q`                           |
+| copy last command output       | `Alt+Space Shift+c`                     |
+| move pane to another window    | `Alt+Space m`                           |
 | jump to pane needing attention | `Alt+Space !`                           |
 | manage sessions                | `Alt+Space s`                           |
 | change settings                | `Alt+Space ,`                           |
@@ -185,7 +185,7 @@ nerdmux keeps for itself. Edits to the file, from anywhere, show in running tool
   `--rcfile` that reads `~/.bashrc` first, zsh a `ZDOTDIR` that hands back to yours, fish an `--init-command`.
   `prompt_mark` picks another mark (`∷` is a math sign, so fonts center it on the line, and nearly every monospace font
   has it), and `prompt = false` keeps your own prompt while keeping `shell_integration` active. In Copy Mode
-  (`Alt+Space c`), `[` and `]` jump between prompts; `Alt+Space y` copies the last command's output.
+  (`Alt+Space c`), `Ctrl+PgUp` and `Ctrl+PgDn` jump between prompts; `Alt+Space Shift+c` copies the last command's output.
 - **Agent status, progress and notifications.** Panes understand OSC 7501 (`working`, `blocked`, `done`, `error`),
   OSC 9;4 progress bars, and OSC 9/99/777 notifications. Window tabs show status badges (`●`, `?`, `✓`, `✗`), the
   status bar shows progress, and `Alt+Space !` jumps straight to the next pane waiting for input.

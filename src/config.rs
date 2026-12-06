@@ -189,7 +189,7 @@ impl Default for Config {
             status: StatusPos::Bottom,
             padding: 1,
             padding_rows: 1,
-            which_key_delay: Duration::from_millis(400),
+            which_key_delay: Duration::from_millis(340),
             repeat_time: Duration::from_millis(700),
             copy_command: None,
             inherit_cwd: true,
@@ -659,7 +659,7 @@ padding = 1                  # empty columns left and right of the panes (0 when
 padding_rows = 1             # empty rows on the edge away from the status bar
 alt_bindings = true          # set to false to drop the built-in chords (Alt+arrows, Alt+1-9, ...)
 extended_keys = true         # ask the terminal for Super and Ctrl+Shift chords (kitty protocol)
-which_key_delay_ms = 400     # how long after the prefix the key guide pops up
+which_key_delay_ms = 340     # how long after the prefix the key guide pops up
 repeat_time_ms = 700         # window in which resize keys repeat without the prefix
 inherit_cwd = true           # new panes start in the directory of the current pane
 dim_inactive = false         # fade the text of panes that do not have the focus
