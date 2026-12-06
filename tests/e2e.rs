@@ -2258,21 +2258,21 @@ fn floating_scratchpad_toggles_and_preserves_state() {
     let mut c = h.attach(90, 26);
     c.wait_text("$");
 
-    // Open scratchpad via leader + o.
+    // Open scratchpad via leader + Space.
     c.key(Key::alt(' '));
-    c.key(Key::ch('o'));
+    c.key(Key::ch(' '));
     c.wait_text("Scratchpad");
     c.run("echo scratch-''alive");
     c.wait_text("scratch-alive");
 
-    // Hide scratchpad via leader + o.
+    // Hide scratchpad via leader + Space.
     c.key(Key::alt(' '));
-    c.key(Key::ch('o'));
+    c.key(Key::ch(' '));
     c.wait_gone("Scratchpad");
 
     // Reopen scratchpad: same shell and text are still there.
     c.key(Key::alt(' '));
-    c.key(Key::ch('o'));
+    c.key(Key::ch(' '));
     c.wait_text("Scratchpad");
     c.wait_text("scratch-alive");
 
@@ -2289,19 +2289,19 @@ fn quick_select_copies_url_and_join_pane_moves_pane_between_windows() {
     c.run("echo 'visit https://example.com/nerdmux now'");
     c.wait_text("https://example.com/nerdmux");
 
-    // Open Quick-Select via leader + u, press 'a' to copy the first match.
+    // Open Quick-Select via leader + q, press 'a' to copy the first match.
     c.key(Key::alt(' '));
-    c.key(Key::ch('u'));
+    c.key(Key::ch('q'));
     c.wait_text(" a ");
     c.key(Key::ch('a'));
     c.wait_text("copied 27 characters");
 
-    // Open a second window and join it back into window 1 via leader + j.
+    // Open a second window and join it back into window 1 via leader + m.
     c.key(Key::alt(' '));
     c.key(Key::ch('t'));
     c.wait_for("2 tabs", |s| s.last().unwrap().contains("2 "));
     c.key(Key::alt(' '));
-    c.key(Key::ch('j'));
+    c.key(Key::ch('m'));
     c.wait_text("Move pane to window");
     c.code(KeyCode::Enter);
     c.wait_gone("Move pane to window");
@@ -2336,7 +2336,7 @@ fn copy_last_output_captures_osc133_command_output() {
     c.pump(Duration::from_millis(150));
 
     c.key(Key::alt(' '));
-    c.key(Key::ch('y'));
+    c.key(Key::ch('C'));
     c.wait_text("copied 14 characters");
 }
 

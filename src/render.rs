@@ -935,7 +935,7 @@ fn help_lines(config: &Config) -> Vec<HelpLine> {
         &[
             ("↑↓  Enter", "pick a session and switch to it"),
             ("n  r  x", "new / rename / kill session"),
-            ("/", "filter by name"),
+            ("Ctrl+f", "filter by name"),
         ],
     );
     section(
@@ -945,6 +945,7 @@ fn help_lines(config: &Config) -> Vec<HelpLine> {
             ("Ctrl+←→", "previous / next word"),
             ("Home  End", "start / end of the line"),
             ("PgUp  PgDn", "a page up / down"),
+            ("Ctrl+PgUp  Ctrl+PgDn", "previous / next prompt"),
             ("Ctrl+Home  Ctrl+End", "oldest / newest line"),
             ("Shift+any of these", "select while moving"),
             ("Ctrl+a", "select everything"),
