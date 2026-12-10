@@ -6,7 +6,7 @@
 </picture>
 </p>
 
-<p align="center">Linux · macOS · <a href="LICENSE">MIT license</a> · Part of <a href="https://ndles.github.io/">NërdTOOLS</a></p>
+<p align="center">Linux · macOS · <a href="LICENSE">MIT license</a> · Part of <a href="https://ndles.github.io/">NerdTOOLS</a></p>
 
 ![nerdmux: panes, windows, detach and reattach, sessions](docs/demo/nerdmux.gif)
 
@@ -153,7 +153,7 @@ color set next to it still wins. Your own themes go in `~/.config/nerdmux/themes
 [themes/synthwave.toml](themes/synthwave.toml) sets every color nerdmux knows, including the gradients `status_bg` and
 `frame` can take, and makes a good starting point.
 
-A theme for every Nërd tool at once (nerdmux, nerdfleet, ...) goes in `~/.config/nerd-theme.toml`: the same `[theme]`
+A theme for every Nerd tool at once (nerdmux, nerdfleet, ...) goes in `~/.config/nerd-theme.toml`: the same `[theme]`
 table, `base` included. nerdmux puts its own `[theme]` on top, so a color set there changes nerdmux alone. The settings
 panel changes the shared theme; `Tab` switches its Theme section to nerdmux's own, and the shared view shows any color
 nerdmux keeps for itself. Edits to the file, from anywhere, show in running tools within a second.
