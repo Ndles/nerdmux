@@ -6,7 +6,7 @@
 </picture>
 </p>
 
-<p align="center">Linux · macOS · <a href="LICENSE">MIT license</a></p>
+<p align="center">Linux · macOS · <a href="LICENSE">MIT license</a> · Part of <a href="https://ndles.github.io/">NërdTOOLS</a></p>
 
 ![nerdmux: panes, windows, detach and reattach, sessions](docs/demo/nerdmux.gif)
 
