@@ -94,6 +94,12 @@ SCENES = [
         ]),
     ]),
     dict(session="web", steps=[
+        (["Alt+Space", "Space"], "toggle a floating scratchpad", [
+            LEADER, "Space", "Sleep 1s", type_("git status"), "Enter", "Sleep 1.4s",
+            LEADER, "Space", "Sleep 800ms",
+        ]),
+    ]),
+    dict(session="web", steps=[
         (["Alt+Space", "t"], "new window", [
             LEADER, type_("t"), "Sleep 800ms", type_("lazygit"), "Enter", "Sleep 2.5s",
         ]),
