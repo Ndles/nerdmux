@@ -4,6 +4,7 @@
 
 use crate::config::{self, Config, StatusPos, Theme};
 use crate::keys::{self, Action, Table};
+use crate::overlay::TextInput;
 use crate::proto::{Key, KeyCode, ALT, CTRL, SHIFT, SUPER};
 use ratatui::style::Color;
 use std::path::Path;
@@ -134,13 +135,13 @@ pub struct Row {
 pub enum Mode {
     Browse,
     /// Typing a new value for the selected row.
-    Edit(String),
+    Edit(TextInput),
     /// Waiting for the key to bind to the selected row.
     Capture,
 }
 
 pub struct Panel {
-    pub query: String,
+    pub query: TextInput,
     pub selected: usize,
     pub scroll: usize,
     pub mode: Mode,
@@ -158,7 +159,7 @@ pub struct Panel {
 impl Panel {
     pub fn open() -> Panel {
         let mut p = Panel {
-            query: String::new(),
+            query: TextInput::new(),
             selected: 0,
             scroll: 0,
             mode: Mode::Browse,
@@ -201,7 +202,7 @@ impl Panel {
 
     pub fn rows(&self, config: &Config) -> Vec<Row> {
         let all = all_rows(config, self);
-        let q = self.query.trim().to_lowercase();
+        let q = self.query.as_str().trim().to_lowercase();
         if q.is_empty() {
             return all;
         }
@@ -216,7 +217,7 @@ impl Panel {
     /// After the query changed: select the first row whose name holds the
     /// query as typed, else one whose name has all its words.
     pub fn select_best(&mut self, config: &Config) {
-        let q = self.query.trim().to_lowercase();
+        let q = self.query.as_str().trim().to_lowercase();
         let rows = self.rows(config);
         let names: Vec<String> = rows.iter().map(|r| r.label.to_lowercase()).collect();
         self.selected = names

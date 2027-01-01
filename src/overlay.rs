@@ -2,7 +2,7 @@
 
 use crate::keys::Action;
 use crate::layout::PaneId;
-use crate::proto::{Key, KeyCode, ALT, CTRL};
+use crate::proto::{Key, KeyCode, ALT, CTRL, SUPER};
 
 pub type SessionId = u32;
 pub type WindowId = u32;
@@ -170,7 +170,7 @@ pub struct PickItem {
 
 pub struct Picker {
     pub title: String,
-    pub query: String,
+    pub query: TextInput,
     pub items: Vec<PickItem>,
     /// Indices into `items` that match the query, best first.
     pub shown: Vec<usize>,
@@ -189,7 +189,7 @@ impl Picker {
         let shown = (0..items.len()).collect();
         Picker {
             title: title.to_string(),
-            query: String::new(),
+            query: TextInput::new(),
             items,
             shown,
             selected,
@@ -200,14 +200,14 @@ impl Picker {
     }
 
     pub fn refilter(&mut self) {
-        if self.query.trim().is_empty() {
+        if self.query.as_str().trim().is_empty() {
             self.shown = (0..self.items.len()).collect();
         } else {
             let mut scored: Vec<(i32, usize)> = self
                 .items
                 .iter()
                 .enumerate()
-                .filter_map(|(i, item)| item_score(&self.query, item).map(|s| (s, i)))
+                .filter_map(|(i, item)| item_score(self.query.as_str(), item).map(|s| (s, i)))
                 .collect();
             scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
             self.shown = scored.into_iter().map(|(_, i)| i).collect();
@@ -241,6 +241,171 @@ impl Picker {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextEdit {
+    Ignored,
+    Moved,
+    Changed,
+}
+
+/// Single-line text field with a UTF-8 byte-offset cursor.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextInput {
+    pub text: String,
+    pub cursor: usize,
+}
+
+impl TextInput {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_text(text: impl Into<String>) -> Self {
+        let text = text.into();
+        let cursor = text.len();
+        Self { text, cursor }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+    }
+
+    pub fn insert_str(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        let pos = self.cursor.min(self.text.len());
+        self.text.insert_str(pos, s);
+        self.cursor = pos + s.len();
+    }
+
+    fn prev_char(&self) -> usize {
+        self.text[..self.cursor].char_indices().next_back().map_or(0, |(i, _)| i)
+    }
+
+    fn next_char(&self) -> usize {
+        if self.cursor >= self.text.len() {
+            return self.text.len();
+        }
+        let c = self.text[self.cursor..].chars().next().unwrap();
+        self.cursor + c.len_utf8()
+    }
+
+    fn prev_word(&self) -> usize {
+        let before = &self.text[..self.cursor];
+        let trimmed = before.trim_end_matches(char::is_whitespace);
+        trimmed.rfind(char::is_whitespace).map_or(0, |i| i + trimmed[i..].chars().next().map_or(1, char::len_utf8))
+    }
+
+    fn next_word(&self) -> usize {
+        let rest = &self.text[self.cursor..];
+        let mut idx = 0;
+        let mut chars = rest.char_indices().peekable();
+        while let Some(&(_, c)) = chars.peek() {
+            if !c.is_whitespace() {
+                break;
+            }
+            idx += c.len_utf8();
+            chars.next();
+        }
+        while let Some(&(_, c)) = chars.peek() {
+            if c.is_whitespace() {
+                break;
+            }
+            idx += c.len_utf8();
+            chars.next();
+        }
+        self.cursor + idx
+    }
+
+    /// Apply a key to this text field.
+    pub fn handle_key(&mut self, key: Key) -> TextEdit {
+        self.cursor = self.cursor.min(self.text.len());
+        match (key.code, key.mods) {
+            (KeyCode::Char(c), mods) if mods & (CTRL | ALT | SUPER) == 0 => {
+                self.text.insert(self.cursor, c);
+                self.cursor += c.len_utf8();
+                TextEdit::Changed
+            }
+            (KeyCode::Backspace, 0) => {
+                if self.cursor > 0 {
+                    let prev = self.prev_char();
+                    self.text.drain(prev..self.cursor);
+                    self.cursor = prev;
+                }
+                TextEdit::Changed
+            }
+            (KeyCode::Delete, 0) | (KeyCode::Char('d'), CTRL) => {
+                if self.cursor < self.text.len() {
+                    let next = self.next_char();
+                    self.text.drain(self.cursor..next);
+                }
+                TextEdit::Changed
+            }
+            (KeyCode::Left, 0) | (KeyCode::Char('b'), CTRL) => {
+                self.cursor = self.prev_char();
+                TextEdit::Moved
+            }
+            (KeyCode::Right, 0) | (KeyCode::Char('f'), CTRL) => {
+                self.cursor = self.next_char();
+                TextEdit::Moved
+            }
+            (KeyCode::Left, CTRL) | (KeyCode::Left, ALT) | (KeyCode::Char('b'), ALT) => {
+                self.cursor = self.prev_word();
+                TextEdit::Moved
+            }
+            (KeyCode::Right, CTRL) | (KeyCode::Right, ALT) | (KeyCode::Char('f'), ALT) => {
+                self.cursor = self.next_word();
+                TextEdit::Moved
+            }
+            (KeyCode::Home, 0) | (KeyCode::Char('a'), CTRL) => {
+                self.cursor = 0;
+                TextEdit::Moved
+            }
+            (KeyCode::End, 0) | (KeyCode::Char('e'), CTRL) => {
+                self.cursor = self.text.len();
+                TextEdit::Moved
+            }
+            (KeyCode::Char('u'), CTRL) => {
+                if self.cursor > 0 {
+                    self.text.drain(..self.cursor);
+                    self.cursor = 0;
+                }
+                TextEdit::Changed
+            }
+            (KeyCode::Char('k'), CTRL) => {
+                self.text.truncate(self.cursor);
+                TextEdit::Changed
+            }
+            (KeyCode::Char('w'), CTRL) | (KeyCode::Backspace, ALT) | (KeyCode::Backspace, CTRL) => {
+                let cut = self.prev_word();
+                if cut < self.cursor {
+                    self.text.drain(cut..self.cursor);
+                    self.cursor = cut;
+                }
+                TextEdit::Changed
+            }
+            (KeyCode::Delete, CTRL) | (KeyCode::Delete, ALT) | (KeyCode::Char('d'), ALT) => {
+                let end = self.next_word();
+                if end > self.cursor {
+                    self.text.drain(self.cursor..end);
+                }
+                TextEdit::Changed
+            }
+            _ => TextEdit::Ignored,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum PromptKind {
     RenameWindow,
@@ -251,8 +416,14 @@ pub enum PromptKind {
 
 pub struct Prompt {
     pub title: String,
-    pub text: String,
+    pub input: TextInput,
     pub kind: PromptKind,
+}
+
+impl Prompt {
+    pub fn new(title: impl Into<String>, text: impl Into<String>, kind: PromptKind) -> Self {
+        Self { title: title.into(), input: TextInput::from_text(text), kind }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -265,25 +436,6 @@ pub enum Kill {
 pub struct Confirm {
     pub text: String,
     pub then: Kill,
-}
-
-/// Apply a key to a single-line text field. Returns true if the key was an edit.
-pub fn edit_text(text: &mut String, key: Key) -> bool {
-    match (key.code, key.mods) {
-        (KeyCode::Char(c), 0) => text.push(c),
-        (KeyCode::Backspace, 0) => {
-            text.pop();
-        }
-        (KeyCode::Char('u'), CTRL) => text.clear(),
-        (KeyCode::Char('w'), CTRL) | (KeyCode::Backspace, ALT) | (KeyCode::Backspace, CTRL) => {
-            let trimmed = text.trim_end().len();
-            text.truncate(trimmed);
-            let cut = text.rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
-            text.truncate(cut);
-        }
-        _ => return false,
-    }
-    true
 }
 
 /// Labels match fuzzily; the detail column (paths, key names) only matches
@@ -385,11 +537,11 @@ mod tests {
         assert_eq!(p.current().unwrap().label, "gamma");
         p.move_by(1);
         assert_eq!(p.current().unwrap().label, "alpha");
-        p.query = "mm".into();
+        p.query = TextInput::from_text("mm");
         p.refilter();
         assert_eq!(p.shown.len(), 1);
         assert_eq!(p.current().unwrap().label, "gamma");
-        p.query = "zzz".into();
+        p.query = TextInput::from_text("zzz");
         p.refilter();
         assert!(p.current().is_none());
         p.move_by(1);
@@ -406,24 +558,49 @@ mod tests {
             "t",
             vec![with("1: bash", "/srv/top/secret"), with("2: top", "/home"), with("3: vim", "/t/o/p")],
         );
-        p.query = "top".into();
+        p.query = TextInput::from_text("top");
         p.refilter();
         let labels: Vec<&str> = p.shown.iter().map(|i| p.items[*i].label.as_str()).collect();
         assert_eq!(labels, ["2: top", "1: bash"]);
     }
 
     #[test]
-    fn text_editing() {
-        let mut s = String::from("hello big world");
-        assert!(edit_text(&mut s, Key::ctrl('w')));
-        assert_eq!(s, "hello big ");
-        assert!(edit_text(&mut s, Key::ctrl('w')));
-        assert_eq!(s, "hello ");
-        assert!(edit_text(&mut s, Key::ch('x')));
-        assert!(edit_text(&mut s, Key::plain(KeyCode::Backspace)));
-        assert_eq!(s, "hello ");
-        assert!(edit_text(&mut s, Key::ctrl('u')));
-        assert_eq!(s, "");
-        assert!(!edit_text(&mut s, Key::plain(KeyCode::Up)));
+    fn text_editing_and_cursor_navigation() {
+        let mut input = TextInput::from_text("hello big world");
+        assert_eq!(input.cursor, input.text.len());
+        assert_eq!(input.handle_key(Key::ctrl('w')), TextEdit::Changed);
+        assert_eq!(input.as_str(), "hello big ");
+        assert_eq!(input.handle_key(Key::ctrl('w')), TextEdit::Changed);
+        assert_eq!(input.as_str(), "hello ");
+        assert_eq!(input.handle_key(Key::ch('x')), TextEdit::Changed);
+        assert_eq!(input.handle_key(Key::plain(KeyCode::Backspace)), TextEdit::Changed);
+        assert_eq!(input.as_str(), "hello ");
+        assert_eq!(input.handle_key(Key::plain(KeyCode::Left)), TextEdit::Moved);
+        assert_eq!(input.handle_key(Key::plain(KeyCode::Left)), TextEdit::Moved);
+        assert_eq!(input.handle_key(Key::ch('!')), TextEdit::Changed);
+        assert_eq!(input.as_str(), "hell!o ");
+        assert_eq!(input.handle_key(Key::plain(KeyCode::Delete)), TextEdit::Changed);
+        assert_eq!(input.as_str(), "hell! ");
+        assert_eq!(input.handle_key(Key::plain(KeyCode::Home)), TextEdit::Moved);
+        assert_eq!(input.handle_key(Key::ch('>')), TextEdit::Changed);
+        assert_eq!(input.as_str(), ">hell! ");
+        assert_eq!(input.handle_key(Key::plain(KeyCode::End)), TextEdit::Moved);
+        assert_eq!(input.handle_key(Key::ch('<')), TextEdit::Changed);
+        assert_eq!(input.as_str(), ">hell! <");
+        assert_eq!(input.handle_key(Key::new(KeyCode::Left, CTRL)), TextEdit::Moved);
+        assert_eq!(input.handle_key(Key::ctrl('k')), TextEdit::Changed);
+        assert_eq!(input.as_str(), ">hell! ");
+        assert_eq!(input.handle_key(Key::ctrl('u')), TextEdit::Changed);
+        assert_eq!(input.as_str(), "");
+        assert_eq!(input.handle_key(Key::plain(KeyCode::Up)), TextEdit::Ignored);
+
+        // Multi-byte UTF-8 cursor navigation stays on character boundaries.
+        let mut utf8 = TextInput::from_text("café");
+        assert_eq!(utf8.handle_key(Key::plain(KeyCode::Left)), TextEdit::Moved);
+        assert_eq!(utf8.handle_key(Key::ch('!')), TextEdit::Changed);
+        assert_eq!(utf8.as_str(), "caf!é");
+        assert_eq!(utf8.handle_key(Key::plain(KeyCode::Right)), TextEdit::Moved);
+        assert_eq!(utf8.handle_key(Key::ch('?')), TextEdit::Changed);
+        assert_eq!(utf8.as_str(), "caf!é?");
     }
 }

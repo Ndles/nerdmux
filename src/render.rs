@@ -4,7 +4,7 @@
 use crate::config::{Config, StatusPos, Theme};
 use crate::keys::{self, Hint};
 use crate::layout::{Geometry, PaneId};
-use crate::overlay::{Confirm, Overlay, Picker, Prompt, RestorePicker};
+use crate::overlay::{Confirm, Overlay, Picker, Prompt, RestorePicker, TextInput};
 use crate::pane::Pane;
 use crate::server::{window_area, window_title, Client, ClientId, Server, Session};
 use alacritty_terminal::term::cell::{Flags, Hyperlink};
@@ -119,6 +119,50 @@ fn tail(s: &str, max: u16) -> &str {
         start = i;
     }
     &s[start..]
+}
+
+/// Slice `input.text` into a visible window of at most `room` display columns
+/// containing `input.cursor`, returning `(slice, cursor_column_offset)`.
+fn visible_input(input: &TextInput, room: u16) -> (&str, u16) {
+    let text = input.text.as_str();
+    let cursor = input.cursor.min(text.len());
+    if room == 0 {
+        return ("", 0);
+    }
+    let before_w = text_width(&text[..cursor]);
+    let total_w = text_width(text);
+    if total_w <= room {
+        return (text, before_w);
+    }
+    let at_cursor_w = text[cursor..].chars().next().and_then(UnicodeWidthChar::width).unwrap_or(0) as u16;
+    let max_before = if cursor < text.len() { room.saturating_sub(at_cursor_w) } else { room };
+    let start = if before_w <= max_before {
+        0
+    } else {
+        let mut used = 0u16;
+        let mut idx = cursor;
+        for (i, c) in text[..cursor].char_indices().rev() {
+            let w = c.width().unwrap_or(0) as u16;
+            if used + w > max_before {
+                break;
+            }
+            used += w;
+            idx = i;
+        }
+        idx
+    };
+    let mut used = 0u16;
+    let mut end = start;
+    for (off, c) in text[start..].char_indices() {
+        let w = c.width().unwrap_or(0) as u16;
+        if used + w > room {
+            break;
+        }
+        used += w;
+        end = start + off + c.len_utf8();
+    }
+    let cursor_col = text_width(&text[start..cursor]);
+    (&text[start..end], cursor_col)
 }
 
 /// Write `text` at (x, y), clipped to `limit` (exclusive) and the buffer.
@@ -476,8 +520,9 @@ pub fn draw_pane(
     }
 }
 
-/// Small label in the pane's top-right corner while scrolled back or copying.
-fn draw_pane_badge(buf: &mut Buffer, rect: Rect, pane: &Pane, theme: &Theme) {
+/// Small label in the pane's top-right corner while scrolled back, copying,
+/// or showing an unfocused split pane's active agent status.
+fn draw_pane_badge(buf: &mut Buffer, rect: Rect, pane: &Pane, theme: &Theme, focused: bool, multi_pane: bool) {
     let (offset, history) = pane.scroll_position();
     let (label, color) = match &pane.copy {
         Some(copy) if copy.search.is_some() => {
@@ -485,6 +530,21 @@ fn draw_pane_badge(buf: &mut Buffer, rect: Rect, pane: &Pane, theme: &Theme) {
         }
         Some(_) => (format!(" COPY  {offset}/{history} "), theme.green),
         None if offset > 0 => (format!(" ↑ {offset}/{history} "), theme.cyan),
+        None if !focused && multi_pane => {
+            use crate::status::ProgramStatus;
+            let st = match pane.program_status {
+                Some(st) if st != ProgramStatus::Idle => st,
+                _ => return,
+            };
+            let who = pane.agent.as_deref().unwrap_or(&pane.name);
+            let color = match st {
+                ProgramStatus::Blocked | ProgramStatus::Error => theme.red,
+                ProgramStatus::Done => theme.green,
+                ProgramStatus::Working => theme.cyan,
+                ProgramStatus::Idle => return,
+            };
+            (format!(" {who}{} ", st.symbol()), color)
+        }
         None => return,
     };
     let label = truncate(&label, rect.width);
@@ -600,15 +660,91 @@ fn draw_pane_numbers(buf: &mut Buffer, geom: &Geometry, order: &[PaneId], active
 
 // ===== status bar ===========================================================
 
+#[derive(Clone, Copy, Default)]
+struct AgentSummary {
+    blocked: u16,
+    error: u16,
+    done: u16,
+    working: u16,
+    total: u16,
+}
+
+impl AgentSummary {
+    fn collect(sessions: &[Session], panes: &HashMap<PaneId, Pane>) -> Self {
+        use crate::status::ProgramStatus;
+        let mut s = Self::default();
+        for session in sessions {
+            for w in &session.windows {
+                for pid in w.layout.panes() {
+                    let Some(p) = panes.get(&pid) else { continue };
+                    if p.agent.is_none() && p.program_status.is_none() {
+                        continue;
+                    }
+                    s.total += 1;
+                    match p.program_status {
+                        Some(ProgramStatus::Blocked) => s.blocked += 1,
+                        Some(ProgramStatus::Error) => s.error += 1,
+                        Some(ProgramStatus::Done) => s.done += 1,
+                        Some(ProgramStatus::Working) => s.working += 1,
+                        Some(ProgramStatus::Idle) | None => {}
+                    }
+                }
+            }
+        }
+        s
+    }
+
+    fn pill(&self, theme: &Theme, base: Style) -> Option<(String, Style)> {
+        if self.total == 0 {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if self.blocked > 0 {
+            parts.push(format!("?{}", self.blocked));
+        }
+        if self.error > 0 {
+            parts.push(format!("✗{}", self.error));
+        }
+        if self.done > 0 {
+            parts.push(format!("✓{}", self.done));
+        }
+        if self.working > 0 {
+            parts.push(format!("●{}", self.working));
+        }
+        let (text, style) = if parts.is_empty() {
+            (format!(" AI {} ", self.total), base.fg(theme.dim))
+        } else {
+            let color = if self.blocked > 0 || self.error > 0 {
+                theme.red
+            } else if self.done > 0 {
+                theme.green
+            } else {
+                theme.cyan
+            };
+            (format!(" {} ", parts.join(" ")), badge(theme, color))
+        };
+        Some((text, style))
+    }
+}
+
 struct StatusInfo<'a> {
     session: &'a Session,
     panes: &'a HashMap<PaneId, Pane>,
+    agents: AgentSummary,
     config: &'a Config,
     prefix_armed: bool,
     message: Option<&'a str>,
 }
 
-fn draw_status(buf: &mut Buffer, y: u16, cols: u16, info: &StatusInfo, tabs: &mut Vec<(u16, u16, u32)>) {
+fn draw_status(
+    buf: &mut Buffer,
+    y: u16,
+    cols: u16,
+    info: &StatusInfo,
+    tabs: &mut Vec<(u16, u16, u32)>,
+    agent_pill: &mut Option<(u16, u16)>,
+) {
+    *agent_pill = None;
     let theme = &info.config.theme;
     let base = Style::default().fg(theme.status_fg).bg(theme.status_bg);
     fill(buf, Rect::new(0, y, cols, 1), base);
@@ -616,46 +752,54 @@ fn draw_status(buf: &mut Buffer, y: u16, cols: u16, info: &StatusInfo, tabs: &mu
     let active_pane = info.panes.get(&window.active);
 
     // Right side, built first so the tabs know how much room is left.
-    let mut right: Vec<(String, Style)> = Vec::new();
+    // Each entry is `(text, style, is_agent_pill)`.
+    let mut right: Vec<(String, Style, bool)> = Vec::new();
     if let Some(msg) = info.message {
-        right.push((format!(" {} ", truncate(msg, cols.saturating_sub(24).max(10))), base.fg(theme.green)));
+        right.push((format!(" {} ", truncate(msg, cols.saturating_sub(24).max(10))), base.fg(theme.green), false));
     }
     if info.prefix_armed {
-        right.push((format!(" {} … ", keys::key_label(info.config.prefix)), badge(theme, theme.magenta)));
+        right.push((format!(" {} … ", keys::key_label(info.config.prefix)), badge(theme, theme.magenta), false));
     }
     if active_pane.is_some_and(|p| p.in_copy_mode()) {
-        right.push((" COPY ".into(), badge(theme, theme.green)));
+        right.push((" COPY ".into(), badge(theme, theme.green), false));
     }
     if let Some(pct) = active_pane.and_then(|p| p.progress) {
-        right.push((format!(" {pct}% "), badge(theme, theme.cyan)));
+        right.push((format!(" {pct}% "), badge(theme, theme.cyan), false));
     }
     if window.sync {
-        right.push((" ALL PANES ".into(), badge(theme, theme.red)));
+        right.push((" ALL PANES ".into(), badge(theme, theme.red), false));
     }
     if window.zoomed {
-        right.push((" ZOOM ".into(), badge(theme, theme.purple)));
+        right.push((" ZOOM ".into(), badge(theme, theme.purple), false));
+    }
+    if let Some((text, style)) = info.agents.pill(theme, base) {
+        right.push((text, style, true));
     }
     // Where the focused pane is: its directory, git branch and how many
     // panes share the window. Dropped first when room is short.
-    let mut place: Vec<(String, Style)> = Vec::new();
+    let mut place: Vec<(String, Style, bool)> = Vec::new();
     if let Some((dir, branch)) = active_pane.and_then(|p| p.place.as_ref()) {
         if cols >= 60 {
-            place.push((format!(" {} ", short_path(&crate::server::tidy_path(dir), 32)), base.fg(theme.status_fg)));
+            place.push((
+                format!(" {} ", short_path(&crate::server::tidy_path(dir), 32)),
+                base.fg(theme.status_fg),
+                false,
+            ));
         }
         if let Some(b) = branch.as_ref().filter(|_| cols >= 80) {
-            place.push((format!(" {} ", truncate(b, 24)), base.fg(theme.green)));
+            place.push((format!(" {} ", truncate(b, 24)), base.fg(theme.green), false));
         }
     }
     let panes = window.layout.count();
     if panes > 1 && cols >= 50 {
-        place.push((format!(" {panes} panes "), base.fg(theme.dim)));
+        place.push((format!(" {panes} panes "), base.fg(theme.dim), false));
     }
     if !place.is_empty() && info.message.is_none() {
         // Badges stay at the far right; the place sits just before them.
         right.splice(0..0, place);
-        right.push((" ".into(), base));
+        right.push((" ".into(), base, false));
     }
-    let right_width: u16 = right.iter().map(|(t, _)| text_width(t)).sum();
+    let right_width: u16 = right.iter().map(|(t, _, _)| text_width(t)).sum();
     let right_start = cols.saturating_sub(right_width);
 
     // Left: session name, then one tab per window.
@@ -731,8 +875,12 @@ fn draw_status(buf: &mut Buffer, y: u16, cols: u16, info: &StatusInfo, tabs: &mu
     }
 
     let mut rx = right_start;
-    for (text, style) in &right {
+    for (text, style, is_pill) in &right {
+        let start = rx;
         rx = put(buf, rx, y, text, cols, *style);
+        if *is_pill && rx > start {
+            *agent_pill = Some((start, rx));
+        }
     }
 
     // A fading status bar: repaint the bar's own background, leaving badges.
@@ -1042,19 +1190,23 @@ fn draw_picker(buf: &mut Buffer, cols: u16, rows: u16, picker: &mut Picker, them
     }
     let body = Style::default().fg(theme.popup_fg).bg(theme.popup_bg);
     let limit = inner.x + inner.width;
-    let mut x = put(buf, inner.x + 1, inner.y, "› ", limit, body.fg(theme.cyan).add_modifier(Modifier::BOLD));
-    let room = limit.saturating_sub(x + 1);
-    if picker.manage && !picker.filtering {
-        put(buf, x, inner.y, "/ to filter", limit, body.fg(theme.dim));
+    let x0 = put(buf, inner.x + 1, inner.y, "› ", limit, body.fg(theme.cyan).add_modifier(Modifier::BOLD));
+    let room = limit.saturating_sub(x0 + 1);
+    let cursor_x = if picker.manage && !picker.filtering {
+        put(buf, x0, inner.y, "/ to filter", limit, body.fg(theme.dim));
+        x0
     } else if picker.query.is_empty() {
-        put(buf, x, inner.y, "type to filter", limit, body.fg(theme.dim));
+        put(buf, x0, inner.y, "type to filter", limit, body.fg(theme.dim));
+        x0
     } else {
-        x = put(buf, x, inner.y, tail(&picker.query, room), limit, body);
-    }
+        let (shown, off) = visible_input(&picker.query, room);
+        put(buf, x0, inner.y, shown, limit, body);
+        x0.saturating_add(off)
+    };
     // The manager takes letters as commands, so it shows no text cursor
     // until filtering starts.
     let typing = !picker.manage || picker.filtering;
-    let cursor = (x.min(limit.saturating_sub(1)), inner.y);
+    let cursor = (cursor_x.min(limit.saturating_sub(1)), inner.y);
     for sx in inner.x..limit {
         put(buf, sx, inner.y + 1, "─", limit, body.fg(theme.border));
     }
@@ -1075,7 +1227,7 @@ fn draw_picker(buf: &mut Buffer, cols: u16, rows: u16, picker: &mut Picker, them
         let marker_style = if selected { style } else { style.fg(theme.green) };
         let mut x = put(buf, inner.x + 1, y, marker, limit, marker_style);
         // With a query the list is flat, so the tree indentation would mislead.
-        let indent = if picker.query.trim().is_empty() { item.indent * 2 } else { 0 };
+        let indent = if picker.query.as_str().trim().is_empty() { item.indent * 2 } else { 0 };
         x += 1 + indent;
         let label_style = if item.indent == 0 || selected { style.add_modifier(Modifier::BOLD) } else { style };
         x = put(buf, x, y, &item.label, limit.saturating_sub(1), label_style);
@@ -1169,13 +1321,16 @@ fn draw_settings(
     let key = list.get(panel.selected).map_or("", |r| r.key.as_str());
     let path = crate::server::tidy_path(&crate::settings::path_for(key, panel.scope));
     let room = limit.saturating_sub(inner.x + 4);
-    let mut x = put(buf, inner.x + 1, inner.y, "› ", limit, body.fg(theme.cyan).add_modifier(Modifier::BOLD));
-    if panel.query.is_empty() {
-        put(buf, x, inner.y, "type to filter", limit, body.fg(theme.dim));
+    let x0 = put(buf, inner.x + 1, inner.y, "› ", limit, body.fg(theme.cyan).add_modifier(Modifier::BOLD));
+    let filter_x = if panel.query.is_empty() {
+        put(buf, x0, inner.y, "type to filter", limit, body.fg(theme.dim));
+        x0
     } else {
-        x = put(buf, x, inner.y, tail(&panel.query, room / 2), limit, body);
-    }
-    let filter_cursor = (x, inner.y);
+        let (shown, off) = visible_input(&panel.query, room / 2);
+        put(buf, x0, inner.y, shown, limit, body);
+        x0.saturating_add(off)
+    };
+    let filter_cursor = (filter_x.min(limit.saturating_sub(1)), inner.y);
     let p = truncate(&path, room / 2);
     put(buf, limit.saturating_sub(text_width(&p) + 1), inner.y, &p, limit, body.fg(theme.dim));
     for sx in inner.x..limit {
@@ -1240,10 +1395,11 @@ fn draw_settings(
         put(buf, inner.x + 3, y, &truncate(&r.label, label_w), value_x, style);
         let mut vx = value_x;
         match (&panel.mode, selected) {
-            (Mode::Edit(text), true) => {
+            (Mode::Edit(input), true) => {
                 let room = limit.saturating_sub(vx + 2);
-                vx = put(buf, vx, y, tail(text, room), limit, style.add_modifier(Modifier::BOLD));
-                cursor = Some((vx.min(limit.saturating_sub(1)), y));
+                let (shown, off) = visible_input(input, room);
+                put(buf, vx, y, shown, limit, style.add_modifier(Modifier::BOLD));
+                cursor = Some((vx.saturating_add(off).min(limit.saturating_sub(1)), y));
                 continue;
             }
             (Mode::Capture, true) => {
@@ -1284,8 +1440,10 @@ fn draw_prompt(buf: &mut Buffer, cols: u16, rows: u16, prompt: &Prompt, theme: &
     let body = Style::default().fg(theme.popup_fg).bg(theme.popup_bg);
     let limit = inner.x + inner.width;
     let room = inner.width.saturating_sub(3);
-    let x = put(buf, inner.x + 1, inner.y, tail(&prompt.text, room), limit, body);
-    Some((x.min(limit.saturating_sub(1)), inner.y))
+    let x0 = inner.x + 1;
+    let (shown, off) = visible_input(&prompt.input, room);
+    put(buf, x0, inner.y, shown, limit, body);
+    Some((x0.saturating_add(off).min(limit.saturating_sub(1)), inner.y))
 }
 
 /// Outer rectangle of a floating popup pane on a `cols` × `rows` terminal.
@@ -1446,7 +1604,13 @@ struct Frame {
     any_motion: bool,
 }
 
-fn compose(client: &mut Client, session: &Session, panes: &mut HashMap<PaneId, Pane>, config: &Config) -> Frame {
+fn compose(
+    client: &mut Client,
+    session: &Session,
+    agents: AgentSummary,
+    panes: &mut HashMap<PaneId, Pane>,
+    config: &Config,
+) -> Frame {
     let theme = &config.theme;
     let (cols, rows) = (client.cols, client.rows);
     let mut buf = Buffer::empty(Rect::new(0, 0, cols, rows));
@@ -1474,12 +1638,13 @@ fn compose(client: &mut Client, session: &Session, panes: &mut HashMap<PaneId, P
     }
 
     draw_borders(&mut buf, area, &geom, window.active, theme);
+    let multi_pane = geom.panes.len() > 1;
     let mut cursor = None;
     for (pid, rect) in &geom.panes {
         let Some(pane) = panes.get_mut(pid) else { continue };
         let focused = *pid == window.active;
         draw_pane(&mut buf, &mut links, *rect, pane, theme, focused, config.dim_inactive && !focused);
-        draw_pane_badge(&mut buf, *rect, pane, theme);
+        draw_pane_badge(&mut buf, *rect, pane, theme, focused, multi_pane);
         if *pid == window.active {
             if let Some(c) = pane.cursor() {
                 let (x, y) = (rect.x + c.col, rect.y + c.row);
@@ -1491,6 +1656,7 @@ fn compose(client: &mut Client, session: &Session, panes: &mut HashMap<PaneId, P
     }
 
     client.tabs.clear();
+    client.agent_pill = None;
     let status_row = match status {
         StatusPos::Top => Some(0),
         StatusPos::Bottom => Some(rows.saturating_sub(1)),
@@ -1500,11 +1666,12 @@ fn compose(client: &mut Client, session: &Session, panes: &mut HashMap<PaneId, P
         let info = StatusInfo {
             session,
             panes,
+            agents,
             config,
             prefix_armed: client.prefix.is_some(),
             message: client.message.as_ref().map(|(m, _)| m.as_str()),
         };
-        draw_status(&mut buf, y, cols, &info, &mut client.tabs);
+        draw_status(&mut buf, y, cols, &info, &mut client.tabs, &mut client.agent_pill);
     } else if let Some((msg, _)) = &client.message {
         // No status bar: show messages on the last line instead.
         let text = format!(" {} ", truncate(msg, cols.saturating_sub(2)));
@@ -1850,7 +2017,8 @@ impl Server {
         let Server { clients, sessions, panes, config, .. } = self;
         let client = clients.get_mut(&cid)?;
         let session = sessions.iter().find(|s| s.id == client.session)?;
-        let frame = compose(client, session, panes, config);
+        let agents = AgentSummary::collect(sessions, panes);
+        let frame = compose(client, session, agents, panes, config);
 
         let full = client.full_redraw || client.prev.area != frame.buf.area;
         let (blank, blank_links);
@@ -2208,8 +2376,7 @@ mod tests {
             popup(&mut buf, Rect::new(0, 0, 40, 10), "A fairly long title", "footer", theme.accent, &theme);
             let mut picker = Picker::new("t", Vec::new());
             draw_picker(&mut buf, w, h, &mut picker, &theme);
-            let prompt =
-                Prompt { title: "x".into(), text: "hello".into(), kind: crate::overlay::PromptKind::RenameWindow };
+            let prompt = Prompt::new("x", "hello", crate::overlay::PromptKind::RenameWindow);
             draw_prompt(&mut buf, w, h, &prompt, &theme);
             let config = Config::default();
             draw_help(&mut buf, w, h, &mut 0, &config);
@@ -2229,5 +2396,22 @@ mod tests {
         assert!(r.max(g).max(b) - r.min(g).min(b) > 60, "{r} {g} {b}");
         assert_eq!(gradient(&[pink], 0.5), None);
         assert_eq!(gradient(&[pink, Color::Indexed(4)], 0.5), None);
+    }
+
+    #[test]
+    fn visible_input_scrolls_around_cursor() {
+        let mut inp = TextInput::from_text("abcdefghij");
+        // Cursor at end: shows tail and cursor right after last char.
+        assert_eq!(visible_input(&inp, 5), ("fghij", 5));
+        // Cursor on 'j': keeps 'j' visible under the cursor.
+        inp.cursor = 9;
+        assert_eq!(visible_input(&inp, 5), ("fghij", 4));
+        // Cursor at start: shows head with cursor at column 0.
+        inp.cursor = 0;
+        assert_eq!(visible_input(&inp, 5), ("abcde", 0));
+        // Short text fits whole.
+        let mut short = TextInput::from_text("main");
+        short.cursor = 2;
+        assert_eq!(visible_input(&short, 20), ("main", 2));
     }
 }

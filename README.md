@@ -67,6 +67,7 @@ nerdmux                # attach to your last session, or start the first one
 | quick-select URL, path or SHA  | `Alt+Space q`                           |
 | copy last command output       | `Alt+Space Shift+c`                     |
 | move pane to another window    | `Alt+Space m`                           |
+| agent overview across sessions | `Alt+Space Shift+a`                     |
 | jump to pane needing attention | `Alt+Space !`                           |
 | manage sessions                | `Alt+Space s`                           |
 | change settings                | `Alt+Space ,`                           |
@@ -102,6 +103,8 @@ nerdmux split -t work --right -- cargo watch              # split a pane and pri
 nerdmux send -t work:tests --enter -- 'git status'        # type into a pane; --interrupt sends Ctrl+C first
 nerdmux capture -t work -n 200                            # a pane's text, scrollback included
 nerdmux panes -t work                                     # one line per pane, tab-separated
+nerdmux status -q blocked -m "Needs input"                # set this pane's agent status (for CLI hooks)
+nerdmux hooks claude                                      # print a Claude Code hooks snippet
 ```
 
 `run` opens a window for the command, leaves your active window alone, and answers when the command ends. It needs no
@@ -186,11 +189,16 @@ nerdmux keeps for itself. Edits to the file, from anywhere, show in running tool
   `prompt_mark` picks another mark (`∷` is a math sign, so fonts center it on the line, and nearly every monospace font
   has it), and `prompt = false` keeps your own prompt while keeping `shell_integration` active. In Copy Mode
   (`Alt+Space c`), `Ctrl+PgUp` and `Ctrl+PgDn` jump between prompts; `Alt+Space Shift+c` copies the last command's output.
-- **Agent status, progress and notifications.** Panes understand OSC 7501 (`working`, `blocked`, `done`, `error`),
-  OSC 9;4 progress bars, and OSC 9/99/777 notifications. Window tabs show status badges (`●`, `?`, `✓`, `✗`), the
-  status bar shows progress, and `Alt+Space !` jumps straight to the next pane waiting for input.
-- **Shift+Enter.** Inserts a literal newline instead of submitting immediately (via Kitty keyboard protocol `CSI 13;2u`
-  for TUIs that support it, bracketed paste newline for modern shells, or `ESC CR` fallback).
+- **Agent overview, status, progress and notifications.** Panes running known AI CLIs (`claude`, `agy`, `codex`,
+  `gemini`, `opencode`, `aider`; configurable with `agents = [...]`) are tracked automatically across all sessions,
+  and any program or hook can also report exact state via `nerdmux status` (see `nerdmux hooks claude`) or OSC 7501
+  (`working`, `blocked`, `done`, `error`), OSC 9;4 progress bars, and OSC 9/99/777 notifications. Window tabs and
+  unfocused split panes show status badges (`●`, `?`, `✓`, `✗`), the status bar shows a clickable cross-session agent
+  pill, `Alt+Space Shift+a` opens the agent overview, and `Alt+Space !` jumps straight to the next pane needing
+  attention.
+- **Shift+Enter.** Inserts a literal newline instead of submitting immediately: panes negotiate both the Kitty
+  keyboard protocol (`CSI ? u` / `CSI > ... u` → `CSI 13;2u`) and xterm `modifyOtherKeys` (`CSI > 4 ; n m` →
+  `CSI 27;2;13~`), falling back to bracketed paste newline for modern shells or `ESC CR`.
 - **Focus events.** Panes that ask for terminal focus tracking (`?1004`) receive focus-in/out events as you move between
   them.
 - **The title.** nerdmux titles the terminal `session › program`. Titles a shell sets for itself at its prompt (Ubuntu's

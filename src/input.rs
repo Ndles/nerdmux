@@ -25,11 +25,40 @@ fn ctrl_byte(c: char) -> Option<u8> {
 }
 
 pub fn encode_key(key: Key, mode: TermMode) -> Vec<u8> {
+    encode_key_with(key, mode, 0)
+}
+
+pub fn encode_key_with(key: Key, mode: TermMode, modify_other_keys: u8) -> Vec<u8> {
     // Super has no place in the classic encodings programs expect.
     let mods = key.mods & !crate::proto::SUPER;
     let alt = mods & ALT != 0;
     let ctrl = mods & CTRL != 0;
-    let mut out = Vec::with_capacity(8);
+    let kitty_disambig = mode.contains(TermMode::DISAMBIGUATE_ESC_CODES);
+    let kitty_all = mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC);
+    let kitty = kitty_disambig || kitty_all;
+    let kitty_alt = mode.contains(TermMode::REPORT_ALTERNATE_KEYS);
+    let kitty_text = mode.contains(TermMode::REPORT_ASSOCIATED_TEXT);
+    let mut out = Vec::with_capacity(16);
+
+    let push_csi_u = |out: &mut Vec<u8>, cp: u32, shifted: Option<u32>, eff_mods: u8, text: Option<u32>| {
+        out.extend_from_slice(format!("\x1b[{cp}").as_bytes());
+        if kitty_alt {
+            if let Some(s) = shifted {
+                out.extend_from_slice(format!(":{s}").as_bytes());
+            }
+        }
+        let emit_text = kitty_text.then_some(text).flatten();
+        if eff_mods != 0 || emit_text.is_some() {
+            out.push(b';');
+            if eff_mods != 0 {
+                out.extend_from_slice(mod_param(eff_mods).to_string().as_bytes());
+            }
+        }
+        if let Some(t) = emit_text {
+            out.extend_from_slice(format!(";{t}").as_bytes());
+        }
+        out.push(b'u');
+    };
 
     // `ESC [ 1 ; <mod> <final>` when modified, SS3 or CSI otherwise.
     let cursor_key = |out: &mut Vec<u8>, fin: u8| {
@@ -51,21 +80,34 @@ pub fn encode_key(key: Key, mode: TermMode) -> Vec<u8> {
 
     match key.code {
         KeyCode::Char(c) => {
-            if alt {
-                out.push(0x1b);
-            }
-            match ctrl.then(|| ctrl_byte(c)).flatten() {
-                Some(b) => out.push(b),
-                None => {
-                    let mut buf = [0u8; 4];
-                    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            if kitty && (ctrl || alt || kitty_all) {
+                let (base, shifted, eff_mods, text_cp) = if c.is_ascii_uppercase() {
+                    (c.to_ascii_lowercase() as u32, Some(c as u32), mods | SHIFT, (!ctrl && !alt).then_some(c as u32))
+                } else if c.is_ascii_lowercase() && (mods & SHIFT != 0) {
+                    let upper = c.to_ascii_uppercase() as u32;
+                    (c as u32, Some(upper), mods, (!ctrl && !alt).then_some(upper))
+                } else {
+                    (c as u32, None, mods, (!ctrl && !alt).then_some(c as u32))
+                };
+                push_csi_u(&mut out, base, shifted, eff_mods, text_cp);
+            } else {
+                if alt {
+                    out.push(0x1b);
+                }
+                match ctrl.then(|| ctrl_byte(c)).flatten() {
+                    Some(b) => out.push(b),
+                    None => {
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                    }
                 }
             }
         }
         KeyCode::Enter => {
-            let kitty = mode.intersects(TermMode::DISAMBIGUATE_ESC_CODES | TermMode::REPORT_ALL_KEYS_AS_ESC);
-            if mods != 0 && kitty {
-                out.extend_from_slice(format!("\x1b[13;{}u", mod_param(mods)).as_bytes());
+            if kitty && (mods != 0 || kitty_all) {
+                push_csi_u(&mut out, 13, None, mods, None);
+            } else if modify_other_keys >= 1 && mods != 0 {
+                out.extend_from_slice(format!("\x1b[27;{};13~", mod_param(mods)).as_bytes());
             } else if mods == SHIFT {
                 if mode.contains(TermMode::BRACKETED_PASTE) {
                     out.extend_from_slice(b"\x1b[200~\n\x1b[201~");
@@ -80,8 +122,12 @@ pub fn encode_key(key: Key, mode: TermMode) -> Vec<u8> {
             }
         }
         KeyCode::Tab => {
-            if mods & SHIFT != 0 {
+            if kitty && (mods != 0 || kitty_all) {
+                push_csi_u(&mut out, 9, None, mods, None);
+            } else if mods & SHIFT != 0 {
                 out.extend_from_slice(b"\x1b[Z");
+            } else if modify_other_keys >= 1 && mods != 0 {
+                out.extend_from_slice(format!("\x1b[27;{};9~", mod_param(mods)).as_bytes());
             } else {
                 if alt {
                     out.push(0x1b);
@@ -89,18 +135,32 @@ pub fn encode_key(key: Key, mode: TermMode) -> Vec<u8> {
                 out.push(b'\t');
             }
         }
-        KeyCode::BackTab => out.extend_from_slice(b"\x1b[Z"),
-        KeyCode::Backspace => {
-            if alt {
-                out.push(0x1b);
+        KeyCode::BackTab => {
+            if kitty {
+                push_csi_u(&mut out, 9, None, mods | SHIFT, None);
+            } else {
+                out.extend_from_slice(b"\x1b[Z");
             }
-            out.push(if ctrl { 0x08 } else { 0x7f });
+        }
+        KeyCode::Backspace => {
+            if kitty && (mods != 0 || kitty_all) {
+                push_csi_u(&mut out, 127, None, mods, None);
+            } else {
+                if alt {
+                    out.push(0x1b);
+                }
+                out.push(if ctrl { 0x08 } else { 0x7f });
+            }
         }
         KeyCode::Esc => {
-            if alt {
+            if kitty {
+                push_csi_u(&mut out, 27, None, mods, None);
+            } else {
+                if alt {
+                    out.push(0x1b);
+                }
                 out.push(0x1b);
             }
-            out.push(0x1b);
         }
         KeyCode::Up => cursor_key(&mut out, b'A'),
         KeyCode::Down => cursor_key(&mut out, b'B'),
@@ -244,9 +304,31 @@ mod tests {
         let shift_enter = Key::new(KeyCode::Enter, SHIFT);
         assert_eq!(encode_key(shift_enter, TermMode::DISAMBIGUATE_ESC_CODES), b"\x1b[13;2u");
         assert_eq!(encode_key(Key::new(KeyCode::Enter, CTRL), TermMode::DISAMBIGUATE_ESC_CODES), b"\x1b[13;5u");
+        assert_eq!(encode_key_with(shift_enter, TermMode::BRACKETED_PASTE, 2), b"\x1b[27;2;13~");
+        assert_eq!(encode_key_with(shift_enter, TermMode::empty(), 1), b"\x1b[27;2;13~");
         assert_eq!(encode_key(shift_enter, TermMode::BRACKETED_PASTE), b"\x1b[200~\n\x1b[201~");
         assert_eq!(encode_key(shift_enter, TermMode::empty()), b"\x1b\r");
         assert_eq!(encode_key(Key::plain(KeyCode::Enter), TermMode::DISAMBIGUATE_ESC_CODES), b"\r");
+        assert_eq!(encode_key(Key::plain(KeyCode::Enter), TermMode::REPORT_ALL_KEYS_AS_ESC), b"\x1b[13u");
+    }
+
+    #[test]
+    fn kitty_keyboard_protocol_disambiguates_keys() {
+        let m = TermMode::DISAMBIGUATE_ESC_CODES;
+        assert_eq!(encode_key(Key::plain(KeyCode::Esc), m), b"\x1b[27u");
+        assert_eq!(encode_key(Key::ctrl('c'), m), b"\x1b[99;5u");
+        assert_eq!(encode_key(Key::ctrl('C'), m), b"\x1b[99;6u");
+        assert_eq!(encode_key(Key::ctrl('C'), m | TermMode::REPORT_ALTERNATE_KEYS), b"\x1b[99:67;6u");
+        assert_eq!(encode_key(Key::alt('b'), m), b"\x1b[98;3u");
+        assert_eq!(encode_key(Key::ch('a'), m), b"a");
+        assert_eq!(encode_key(Key::ch('A'), m), b"A");
+        assert_eq!(encode_key(Key::plain(KeyCode::BackTab), m), b"\x1b[9;2u");
+        assert_eq!(encode_key(Key::new(KeyCode::Backspace, CTRL), m), b"\x1b[127;5u");
+        assert_eq!(encode_key(Key::ch('a'), TermMode::REPORT_ALL_KEYS_AS_ESC), b"\x1b[97u");
+        assert_eq!(
+            encode_key(Key::ch('a'), TermMode::REPORT_ALL_KEYS_AS_ESC | TermMode::REPORT_ASSOCIATED_TEXT),
+            b"\x1b[97;;97u"
+        );
     }
 
     #[test]

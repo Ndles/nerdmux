@@ -8,7 +8,7 @@
 
 use std::io::{self, Read, Write};
 
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 const MAX_FRAME: u32 = 64 * 1024 * 1024;
 
 pub const SHIFT: u8 = 1;
@@ -215,6 +215,13 @@ pub enum Request {
     Up {
         name: String,
         detached: bool,
+    },
+    /// Explicitly set or clear a pane's agent/program status (for CLI hooks).
+    Status {
+        target: Option<String>,
+        pane: Option<u32>,
+        status: String,
+        message: Option<String>,
     },
 }
 
@@ -614,6 +621,13 @@ impl Wire for Request {
                 name.put(out);
                 detached.put(out);
             }
+            Request::Status { target, pane, status, message } => {
+                out.push(19);
+                target.put(out);
+                pane.put(out);
+                status.put(out);
+                message.put(out);
+            }
         }
     }
     fn get(input: &mut &[u8]) -> io::Result<Self> {
@@ -665,6 +679,12 @@ impl Wire for Request {
             },
             17 => Request::SaveLayout { target: Wire::get(input)?, pane: Wire::get(input)?, name: Wire::get(input)? },
             18 => Request::Up { name: Wire::get(input)?, detached: Wire::get(input)? },
+            19 => Request::Status {
+                target: Wire::get(input)?,
+                pane: Wire::get(input)?,
+                status: Wire::get(input)?,
+                message: Wire::get(input)?,
+            },
             _ => return Err(bad("unknown request")),
         })
     }
@@ -809,6 +829,12 @@ mod tests {
             },
             Request::SaveLayout { target: Some("w".into()), pane: None, name: "dev".into() },
             Request::Up { name: "dev".into(), detached: false },
+            Request::Status {
+                target: Some("w:1".into()),
+                pane: None,
+                status: "blocked".into(),
+                message: Some("Needs approval".into()),
+            },
         ] {
             let msg = C2S::Hello { version: 1, cols: 1, rows: 1, cwd: String::new(), env: Vec::new(), request };
             assert_eq!(format!("{:?}", round_trip(msg.clone())), format!("{msg:?}"));

@@ -78,6 +78,8 @@ pub enum Action {
     Switcher,
     /// List of sessions with keys to switch, create, rename and kill.
     Sessions,
+    /// Overview of running AI agent panes across all sessions.
+    Agents,
     /// Jump to the next pane or window that needs attention (bell, OSC 7501 blocked/error, notification).
     NextAttention,
     /// Save all live sessions for later restore.
@@ -143,6 +145,7 @@ impl Action {
             Action::Detach => "detach".into(),
             Action::Switcher => "switcher".into(),
             Action::Sessions => "sessions".into(),
+            Action::Agents => "agents".into(),
             Action::NextAttention => "next-attention".into(),
             Action::SaveSessions => "save-sessions".into(),
             Action::RestoreSessions => "restore-sessions".into(),
@@ -217,6 +220,7 @@ impl Action {
             "detach" => Action::Detach,
             "switcher" | "choose-tree" | "find" => Action::Switcher,
             "sessions" | "session-manager" => Action::Sessions,
+            "agents" | "agent-overview" => Action::Agents,
             "next-attention" | "attention" => Action::NextAttention,
             "save-sessions" | "save" => Action::SaveSessions,
             "restore-sessions" | "restore" => Action::RestoreSessions,
@@ -277,6 +281,7 @@ impl Action {
             Action::Detach => "detach".into(),
             Action::Switcher => "find a session, window or pane".into(),
             Action::Sessions => "manage sessions".into(),
+            Action::Agents => "agent overview".into(),
             Action::NextAttention => "next pane needing attention".into(),
             Action::SaveSessions => "save sessions for restore".into(),
             Action::RestoreSessions => "restore saved sessions".into(),
@@ -336,6 +341,7 @@ impl Action {
             | Action::Detach
             | Action::Switcher
             | Action::Sessions
+            | Action::Agents
             | Action::NextAttention
             | Action::SaveSessions
             | Action::RestoreSessions => "Sessions",
@@ -401,6 +407,7 @@ impl Action {
             MoveWindowLeft,
             MoveWindowRight,
             Sessions,
+            Agents,
             Switcher,
             NewSession,
             NextSession,
@@ -602,6 +609,7 @@ pub fn default_prefix_table() -> Table {
         (c('N'), RenameSession),
         (c('X'), KillSession),
         (c('d'), Detach),
+        (c('A'), Agents),
         (c('!'), NextAttention),
         // Copy & paste
         (c('c'), CopyMode),

@@ -93,6 +93,117 @@ impl ProgramStatus {
             ProgramStatus::Error => " ✗",
         }
     }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            ProgramStatus::Idle => "·",
+            ProgramStatus::Working => "●",
+            ProgramStatus::Blocked => "?",
+            ProgramStatus::Done => "✓",
+            ProgramStatus::Error => "✗",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ProgramStatus::Idle => "idle",
+            ProgramStatus::Working => "working",
+            ProgramStatus::Blocked => "waiting",
+            ProgramStatus::Done => "done",
+            ProgramStatus::Error => "error",
+        }
+    }
+
+    /// Ordering for the agent overview: panes needing user action first.
+    pub fn urgency(self) -> u8 {
+        match self {
+            ProgramStatus::Idle => 0,
+            ProgramStatus::Working => 1,
+            ProgramStatus::Done => 2,
+            ProgramStatus::Error => 3,
+            ProgramStatus::Blocked => 4,
+        }
+    }
+
+    /// Parse a status name (`working`, `blocked`, `done`, `error`, `idle`, `clear`).
+    /// Returns `Some(None)` to clear status, `Some(Some(st))` to set it, or `None` if unknown.
+    pub fn parse(s: &str) -> Option<Option<ProgramStatus>> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "clear" | "none" | "reset" => Some(None),
+            "idle" => Some(Some(ProgramStatus::Idle)),
+            "working" | "running" | "busy" | "active" => Some(Some(ProgramStatus::Working)),
+            "blocked" | "waiting" | "input" | "needs_input" | "attention" => Some(Some(ProgramStatus::Blocked)),
+            "done" | "completed" | "finished" | "success" => Some(Some(ProgramStatus::Done)),
+            "error" | "failed" => Some(Some(ProgramStatus::Error)),
+            _ => None,
+        }
+    }
+}
+
+/// XTerm `modifyOtherKeys` mode change or query (`CSI > 4 ; n m`, `CSI ? 4 m`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModKeysEvent {
+    Set(u8),
+    Query,
+}
+
+/// Finds xterm `modifyOtherKeys` sequences in a program's output, even when
+/// split across reads.
+#[derive(Default)]
+pub struct ModKeysScanner {
+    state: ModKeysState,
+    prefix: u8,
+    buf: [u8; 8],
+    len: usize,
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum ModKeysState {
+    #[default]
+    Text,
+    Esc,
+    Csi,
+    Params,
+}
+
+impl ModKeysScanner {
+    pub fn push(&mut self, b: u8) -> Option<ModKeysEvent> {
+        const ESC: u8 = 0x1b;
+        match (self.state, b) {
+            (_, ESC) => {
+                self.state = ModKeysState::Esc;
+                self.len = 0;
+            }
+            (ModKeysState::Esc, b'[') => {
+                self.state = ModKeysState::Csi;
+            }
+            (ModKeysState::Csi, b'>' | b'?') => {
+                self.prefix = b;
+                self.len = 0;
+                self.state = ModKeysState::Params;
+            }
+            (ModKeysState::Params, b'0'..=b'9' | b';') if self.len < self.buf.len() => {
+                self.buf[self.len] = b;
+                self.len += 1;
+            }
+            (ModKeysState::Params, b'm') => {
+                self.state = ModKeysState::Text;
+                let params = &self.buf[..self.len];
+                return match (self.prefix, params) {
+                    (b'>', b"" | b"4" | b"4;0") => Some(ModKeysEvent::Set(0)),
+                    (b'>', b"4;1") => Some(ModKeysEvent::Set(1)),
+                    (b'>', b"4;2") => Some(ModKeysEvent::Set(2)),
+                    (b'?', b"4") => Some(ModKeysEvent::Query),
+                    _ => None,
+                };
+            }
+            _ => {
+                self.state = ModKeysState::Text;
+                self.len = 0;
+            }
+        }
+        None
+    }
 }
 
 /// Shell-integration & agent OSC events parsed from a pane's output stream:
@@ -108,7 +219,7 @@ pub enum OscEvent {
     CommandStart,
     CommandDone(Option<i32>),
     Cwd(std::path::PathBuf),
-    ProgramStatus(Option<ProgramStatus>),
+    ProgramStatus { status: Option<ProgramStatus>, note: Option<String> },
     Progress(Option<u8>),
     Notify { title: Option<String>, body: String },
 }
@@ -213,19 +324,21 @@ fn parse_osc(data: &[u8]) -> Option<OscEvent> {
 }
 
 fn parse_osc7501(rest: &str) -> Option<OscEvent> {
-    // Supports both simple `OSC 7501;working` and key=value forms like `OSC 7501;state=blocked;...`.
-    let first = rest.split(';').next()?.trim();
-    let state = first.strip_prefix("state=").unwrap_or(first).to_ascii_lowercase();
-    let parsed = match state.as_str() {
-        "" | "clear" | "none" | "reset" => None,
-        "idle" => Some(ProgramStatus::Idle),
-        "working" | "running" | "busy" | "active" => Some(ProgramStatus::Working),
-        "blocked" | "waiting" | "input" | "needs_input" | "attention" => Some(ProgramStatus::Blocked),
-        "done" | "completed" | "finished" | "success" => Some(ProgramStatus::Done),
-        "error" | "failed" => Some(ProgramStatus::Error),
-        _ => return None,
-    };
-    Some(OscEvent::ProgramStatus(parsed))
+    // Supports both simple `OSC 7501;working` and key=value forms like `OSC 7501;state=blocked;msg=Needs approval`.
+    let mut parts = rest.split(';');
+    let first = parts.next()?.trim();
+    let state = first.strip_prefix("state=").unwrap_or(first);
+    let status = ProgramStatus::parse(state)?;
+    let mut note = None;
+    for part in parts {
+        if let Some(val) = part.trim().strip_prefix("msg=").or_else(|| part.trim().strip_prefix("note=")) {
+            let clean = sanitize_notify(val);
+            if !clean.is_empty() {
+                note = Some(clean);
+            }
+        }
+    }
+    Some(OscEvent::ProgramStatus { status, note })
 }
 
 fn parse_osc9(rest: &str) -> Option<OscEvent> {
@@ -236,7 +349,7 @@ fn parse_osc9(rest: &str) -> Option<OscEvent> {
         return match state {
             "0" => Some(OscEvent::Progress(None)),
             "1" | "2" | "4" => Some(OscEvent::Progress(Some(pct.unwrap_or(0)))),
-            "3" => Some(OscEvent::ProgramStatus(Some(ProgramStatus::Working))),
+            "3" => Some(OscEvent::ProgramStatus { status: Some(ProgramStatus::Working), note: None }),
             _ => None,
         };
     }
@@ -410,10 +523,19 @@ mod tests {
     fn parses_osc_7501_progress_and_notifications() {
         let mut s = OscScanner::default();
         let mut feed = |bytes: &[u8]| bytes.iter().filter_map(|b| s.push(*b)).collect::<Vec<_>>();
-        assert_eq!(feed(b"\x1b]7501;working\x07"), vec![OscEvent::ProgramStatus(Some(ProgramStatus::Working))]);
-        assert_eq!(feed(b"\x1b]7501;state=blocked\x1b\\"), vec![OscEvent::ProgramStatus(Some(ProgramStatus::Blocked))]);
-        assert_eq!(feed(b"\x1b]7501;done\x07"), vec![OscEvent::ProgramStatus(Some(ProgramStatus::Done))]);
-        assert_eq!(feed(b"\x1b]7501;clear\x07"), vec![OscEvent::ProgramStatus(None)]);
+        assert_eq!(
+            feed(b"\x1b]7501;working\x07"),
+            vec![OscEvent::ProgramStatus { status: Some(ProgramStatus::Working), note: None }]
+        );
+        assert_eq!(
+            feed(b"\x1b]7501;state=blocked;msg=Needs approval\x1b\\"),
+            vec![OscEvent::ProgramStatus { status: Some(ProgramStatus::Blocked), note: Some("Needs approval".into()) }]
+        );
+        assert_eq!(
+            feed(b"\x1b]7501;done\x07"),
+            vec![OscEvent::ProgramStatus { status: Some(ProgramStatus::Done), note: None }]
+        );
+        assert_eq!(feed(b"\x1b]7501;clear\x07"), vec![OscEvent::ProgramStatus { status: None, note: None }]);
         assert_eq!(feed(b"\x1b]9;4;1;65\x07"), vec![OscEvent::Progress(Some(65))]);
         assert_eq!(feed(b"\x1b]9;4;0\x07"), vec![OscEvent::Progress(None)]);
         assert_eq!(
@@ -425,5 +547,17 @@ mod tests {
             vec![OscEvent::Notify { title: Some("Agent".into()), body: "Needs approval".into() }]
         );
         assert_eq!(feed(b"\x1b]99;i=1:d=0;hello\x1b\\"), vec![OscEvent::Notify { title: None, body: "hello".into() }]);
+    }
+
+    #[test]
+    fn parses_modify_other_keys_even_when_split() {
+        let mut s = ModKeysScanner::default();
+        let mut feed = |bytes: &[u8]| bytes.iter().filter_map(|b| s.push(*b)).collect::<Vec<_>>();
+        assert_eq!(feed(b"text\x1b[38;5;1m\x1b[>4;2m"), vec![ModKeysEvent::Set(2)]);
+        assert!(feed(b"\x1b[>4;").is_empty());
+        assert_eq!(feed(b"1m"), vec![ModKeysEvent::Set(1)]);
+        assert_eq!(feed(b"\x1b[?4m"), vec![ModKeysEvent::Query]);
+        assert_eq!(feed(b"\x1b[>4;0m\x1b[>4m\x1b[>m"), vec![ModKeysEvent::Set(0); 3]);
+        assert!(feed(b"\x1b[>0;2m\x1b[?2m").is_empty());
     }
 }

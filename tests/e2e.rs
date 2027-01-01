@@ -2408,3 +2408,137 @@ fn kill_server_save_works_across_protocol_versions() {
     assert!(text(&out.stdout).contains("stopped older server"), "{}", text(&out.stdout));
     assert!(older.wait().unwrap().success());
 }
+
+#[test]
+fn shift_enter_negotiates_kitty_and_modify_other_keys() {
+    let h = Harness::new();
+    let mut c = h.attach(90, 24);
+    c.wait_text("$");
+
+    let script = concat!(
+        "import os, select, sys, termios, tty\n",
+        "fd = sys.stdin.fileno()\n",
+        "old = termios.tcgetattr(fd)\n",
+        "tty.setraw(fd)\n",
+        "def read_reply():\n",
+        "    buf = b''\n",
+        "    while select.select([fd], [], [], 1.0)[0]:\n",
+        "        chunk = os.read(fd, 64)\n",
+        "        if not chunk: break\n",
+        "        buf += chunk\n",
+        "        if not select.select([fd], [], [], 0.05)[0]: break\n",
+        "    return buf\n",
+        "try:\n",
+        "    os.write(1, b'\\x1b[?u')\n",
+        "    r1 = read_reply()\n",
+        "    os.write(1, b'\\x1b[>1u')\n",
+        "    os.write(1, f'KQUERY={r1.hex()}\\r\\n'.encode())\n",
+        "    k1 = read_reply()\n",
+        "    os.write(1, b'\\x1b[<u')\n",
+        "    os.write(1, f'KKEY={k1.hex()}\\r\\n'.encode())\n",
+        "    os.write(1, b'\\x1b[?4m')\n",
+        "    r2 = read_reply()\n",
+        "    os.write(1, b'\\x1b[>4;2m')\n",
+        "    os.write(1, f'MQUERY={r2.hex()}\\r\\n'.encode())\n",
+        "    k2 = read_reply()\n",
+        "    os.write(1, b'\\x1b[>4;0m')\n",
+        "    os.write(1, f'MKEY={k2.hex()}\\r\\n'.encode())\n",
+        "finally:\n",
+        "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n",
+    );
+    let path = h.dir.join("keys_probe.py");
+    std::fs::write(&path, script).unwrap();
+    c.run(&format!("python3 {}", path.display()));
+
+    // 1. Kitty query replied with `\x1b[?0u` (1b5b3f3075) and enabled Kitty mode.
+    c.wait_text("KQUERY=1b5b3f3075");
+    c.key(Key::new(KeyCode::Enter, SHIFT));
+    // Shift+Enter encoded as `\x1b[13;2u` (1b5b31333b3275).
+    c.wait_text("KKEY=1b5b31333b3275");
+
+    // 2. modifyOtherKeys query replied with `\x1b[>4;0m` (1b5b3e343b306d) and enabled level 2.
+    c.wait_text("MQUERY=1b5b3e343b306d");
+    c.key(Key::new(KeyCode::Enter, SHIFT));
+    // Shift+Enter encoded as `\x1b[27;2;13~` (1b5b32373b323b31337e).
+    c.wait_text("MKEY=1b5b32373b323b31337e");
+}
+
+#[test]
+fn rename_prompt_supports_arrow_navigation() {
+    let h = Harness::new();
+    let mut c = h.attach(90, 24);
+    c.wait_text("$");
+
+    // Rename window: pre-filled with "sh"; move left twice, insert "my-", move right to end, append "-1".
+    c.prefix('n');
+    c.wait_text("Rename window");
+    c.code(KeyCode::Left);
+    c.code(KeyCode::Left);
+    c.typed("my-");
+    c.code(KeyCode::Right);
+    c.code(KeyCode::Right);
+    c.typed("-1");
+    c.code(KeyCode::Enter);
+    c.wait_for("renamed window in status bar", |s| s.last().unwrap().contains("my-sh-1"));
+
+    // Rename session: pre-filled with "main"; edit in the middle with Left, insert, Delete, Home, End.
+    c.prefix('N');
+    c.wait_text("Rename session");
+    c.code(KeyCode::Left);
+    c.code(KeyCode::Left);
+    c.typed("x");
+    c.code(KeyCode::Delete);
+    c.code(KeyCode::Home);
+    c.typed("dev-");
+    c.code(KeyCode::End);
+    c.typed("2");
+    c.code(KeyCode::Enter);
+    c.wait_for("renamed session in status bar", |s| s.last().unwrap().contains("dev-maxn2"));
+}
+
+#[test]
+fn agent_status_cli_pill_overview_and_split_badge() {
+    let h = Harness::new();
+    let mut c = h.attach(100, 26);
+    c.wait_text("$");
+
+    // Start a second detached session and mark its pane as blocked with a note.
+    assert!(h.nerdmux(&["new", "-d", "-s", "agent-work"]).status.success());
+    let out = h.nerdmux(&["status", "-t", "agent-work", "blocked", "-m", "Approve bash"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+
+    // Current session ("main") must show the cross-session `?1` agent pill in its status bar.
+    c.wait_for("cross-session agent pill on main status bar", |s| s.last().unwrap().contains("?1"));
+
+    // Split current window and mark the unfocused left pane as working -> split corner badge appears.
+    c.prefix('\\');
+    c.wait_for("split active", |s| s[1].contains('▕'));
+    let left_id =
+        panes(&h).into_iter().find(|p| p[0] == "main" && p[4] == "0").map(|p| p[3].clone()).expect("unfocused pane id");
+    let out = h.nerdmux(&["status", "-p", &left_id, "working"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    c.wait_for("status bar pill shows ?1 ●1", |s| s.last().unwrap().contains("?1 ●1"));
+    c.wait_for("unfocused split corner badge", |s| s.iter().any(|l| l.contains(" ● ")));
+
+    // Open Agents overview via leader + Shift+a: blocked agent sorts first with its note.
+    c.key(Key::alt(' '));
+    c.key(Key::ch('A'));
+    c.wait_text("Agents");
+    c.wait_text("agent-work");
+    c.wait_text("Approve bash");
+
+    // Enter jumps straight into the blocked agent's session.
+    c.code(KeyCode::Enter);
+    c.wait_gone("Agents");
+    c.wait_for("switched to agent-work session", |s| s.last().unwrap().contains("agent-work"));
+
+    // `-q` outside nerdmux (no target/pane) exits 0 silently.
+    let bin = std::env::var("NERDMUX_TEST_BIN").unwrap_or_else(|_| BIN.to_string());
+    let out = Command::new(bin)
+        .args(["status", "-q", "working"])
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "quiet status failed: {}", text(&out.stderr));
+}

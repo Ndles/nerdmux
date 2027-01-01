@@ -7,7 +7,7 @@ use crate::input;
 use crate::keys::{self, Action, Direction};
 use crate::layout::{self, Axis, Geometry, Node, PaneId, Preset};
 use crate::overlay::{
-    edit_text, Confirm, Kill, Overlay, PickItem, Picker, Prompt, PromptKind, SessionId, Target, WindowId,
+    Confirm, Kill, Overlay, PickItem, Picker, Prompt, PromptKind, SessionId, Target, TextEdit, TextInput, WindowId,
 };
 use crate::pane::{Notice, Pane, PaneEvent, SpawnOpts};
 use crate::proto::{
@@ -48,7 +48,7 @@ const STALE_POLL: Duration = Duration::from_millis(30);
 /// Maximum number of unauthenticated connections awaiting `Hello`.
 const MAX_PENDING_CONNS: usize = 64;
 
-type PanePollEntry = (PaneId, Option<i32>, Option<String>, Option<(PathBuf, Option<String>)>);
+type PanePollEntry = (PaneId, Option<i32>, Option<String>, Option<(PathBuf, Option<String>)>, Option<String>);
 
 pub enum Event {
     PtyWake,
@@ -265,6 +265,8 @@ pub struct Client {
     pub message: Option<(String, Instant)>,
     /// Clickable window tabs in the status bar: (first column, end column, window).
     pub tabs: Vec<(u16, u16, WindowId)>,
+    /// Clickable cross-session agent status pill in the status bar: (first col, end col).
+    pub agent_pill: Option<(u16, u16)>,
     pub drag: Option<Drag>,
     last_click: Option<(Instant, u16, u16, u8)>,
     /// Cursor state last sent to the terminal: (col, row, DECSCUSR style).
@@ -739,14 +741,27 @@ impl Server {
                 }
                 self.dirty = true;
             }
-            // Poll foreground program name, CWD and git branch off the main
-            // loop so a stalled NFS/FUSE mount can never freeze the server.
+            // Advance passive agent status (working -> done/idle after quiet period).
+            let focused_panes: BTreeSet<PaneId> = self
+                .clients
+                .values()
+                .filter_map(|c| self.sessions.iter().find(|s| s.id == c.session).map(|s| s.window().active))
+                .collect();
+            for (&pid, pane) in &mut self.panes {
+                if pane.tick_passive_status(now, focused_panes.contains(&pid)) {
+                    self.dirty = true;
+                }
+            }
+            // Poll foreground program name, CWD, git branch and agent identity off the
+            // main loop so a stalled NFS/FUSE mount can never freeze the server.
             if self.poll_busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
                 let mut targets: Vec<(PaneId, Option<i32>, Option<i32>)> = Vec::new();
                 for s in &self.sessions {
                     for w in &s.windows {
-                        if let Some((fg, shell_pid)) = self.panes.get(&w.active).and_then(|p| p.poll_target()) {
-                            targets.push((w.active, fg, shell_pid));
+                        for pid in w.layout.panes() {
+                            if let Some((fg, shell_pid)) = self.panes.get(&pid).and_then(|p| p.poll_target()) {
+                                targets.push((pid, fg, shell_pid));
+                            }
                         }
                     }
                 }
@@ -755,6 +770,7 @@ impl Server {
                 } else {
                     let tx = self.tx.clone();
                     let busy = self.poll_busy.clone();
+                    let agents = self.config.agents.clone();
                     if thread::Builder::new()
                         .name("pane-poll".into())
                         .spawn(move || {
@@ -762,6 +778,9 @@ impl Server {
                                 .into_iter()
                                 .map(|(id, fg, shell_pid)| {
                                     let name = fg.and_then(crate::procinfo::name);
+                                    let cmdline = fg.and_then(crate::procinfo::cmdline);
+                                    let agent =
+                                        crate::procinfo::detect_agent(name.as_deref(), cmdline.as_deref(), &agents);
                                     let dir = fg
                                         .and_then(crate::procinfo::cwd)
                                         .or_else(|| shell_pid.and_then(crate::procinfo::cwd));
@@ -769,7 +788,7 @@ impl Server {
                                         let branch = crate::procinfo::git_branch(&d);
                                         (d, branch)
                                     });
-                                    (id, fg, name, place)
+                                    (id, fg, name, place, agent)
                                 })
                                 .collect();
                             busy.store(false, Ordering::SeqCst);
@@ -881,9 +900,9 @@ impl Server {
                 }
             }
             Event::PaneInfo(entries) => {
-                for (id, fg, name, place) in entries {
+                for (id, fg, name, place, agent) in entries {
                     if let Some(p) = self.panes.get_mut(&id) {
-                        if p.apply_poll(fg, name, place) {
+                        if p.apply_poll(fg, name, place, agent) {
                             self.dirty = true;
                         }
                     }
@@ -1334,6 +1353,52 @@ impl Server {
                     Err(e) => reply(format!("nerdmux: {e}"), 1),
                 }
             }
+            Request::Status { target, pane, status, message } => {
+                let Some(parsed) = crate::status::ProgramStatus::parse(&status) else {
+                    return reply(
+                        format!(
+                            "nerdmux: unknown status {status:?} (use working, blocked, done, error, idle, or clear)"
+                        ),
+                        1,
+                    );
+                };
+                match self.resolve_pane(target.as_deref(), pane) {
+                    Ok(pid) => {
+                        let clean_msg = message
+                            .map(|m| m.chars().filter(|c| !c.is_control()).take(200).collect::<String>())
+                            .map(|m| m.trim().to_string())
+                            .filter(|m| !m.is_empty());
+                        let is_focused = self.pane_is_focused(pid);
+                        if let Some(p) = self.panes.get_mut(&pid) {
+                            p.set_status(parsed, clean_msg.clone(), true);
+                            if is_focused && parsed == Some(crate::status::ProgramStatus::Done) {
+                                p.attention = false;
+                            }
+                        }
+                        if !is_focused && parsed.is_some_and(crate::status::ProgramStatus::needs_attention) {
+                            if let Some((sid, wid)) = self.locate_pane(pid) {
+                                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                                    if s.active != wid {
+                                        if let Some(w) = s.windows.iter_mut().find(|w| w.id == wid) {
+                                            w.bell = true;
+                                        }
+                                    }
+                                }
+                                if let Some(note) = clean_msg {
+                                    let osc = format!("\x1b]9;{note}\x07");
+                                    for c in self.clients.values_mut().filter(|c| c.session == sid) {
+                                        c.pending.extend_from_slice(osc.as_bytes());
+                                        c.message = Some((note.clone(), Instant::now() + MESSAGE_TIME * 2));
+                                    }
+                                }
+                            }
+                        }
+                        self.dirty = true;
+                        reply(String::new(), 0);
+                    }
+                    Err(e) => reply(format!("nerdmux: {e}"), 1),
+                }
+            }
         }
         if let Some(env) = gnome_env {
             if self.clients.contains_key(&id) {
@@ -1469,6 +1534,7 @@ impl Server {
             back_to_sessions: None,
             message: None,
             tabs: Vec::new(),
+            agent_pill: None,
             drag: None,
             last_click: None,
             cursor: None,
@@ -1810,8 +1876,29 @@ impl Server {
             c.session = sid;
             c.drag = None;
         }
+        self.acknowledge_active(sid);
         self.adopt_client_size(cid);
         self.dirty = true;
+    }
+
+    /// True if `pid` is currently visible and focused in any attached client.
+    fn pane_is_focused(&self, pid: PaneId) -> bool {
+        let Some((sid, wid)) = self.locate_pane(pid) else { return false };
+        let active_in_session =
+            self.sessions.iter().any(|s| s.id == sid && s.active == wid && s.window().active == pid);
+        if !active_in_session {
+            return false;
+        }
+        self.clients.is_empty() || self.clients.values().any(|c| c.session == sid)
+    }
+
+    /// Mark the active pane of `sid` as seen by the user.
+    fn acknowledge_active(&mut self, sid: SessionId) {
+        if let Some(pid) = self.active_pane(sid) {
+            if let Some(p) = self.panes.get_mut(&pid) {
+                p.note_focused();
+            }
+        }
     }
 
     fn remove_session(&mut self, sid: SessionId) {
@@ -2008,7 +2095,7 @@ impl Server {
         }
         if let Some(p) = self.panes.get_mut(&pid) {
             p.last_focus = stamp;
-            p.attention = false;
+            p.note_focused();
             if prev.is_some() {
                 p.send_focus(true);
             }
@@ -2210,10 +2297,23 @@ impl Server {
 
     fn notify(&mut self, pid: PaneId, title: Option<String>, body: String) {
         let Some((sid, wid)) = self.locate_pane(pid) else { return };
-        let is_focused = self.sessions.iter().any(|s| s.id == sid && s.active == wid && s.window().active == pid);
+        let is_focused = self.pane_is_focused(pid);
+        let text = match title {
+            Some(t) if !body.is_empty() => format!("{t}: {body}"),
+            Some(t) => t,
+            None => body,
+        };
         if !is_focused {
             if let Some(p) = self.panes.get_mut(&pid) {
-                p.attention = true;
+                if p.agent.is_some() && !p.status_explicit {
+                    let note = (!text.is_empty()).then(|| text.clone());
+                    p.set_status(Some(crate::status::ProgramStatus::Blocked), note, false);
+                } else {
+                    p.attention = true;
+                    if !text.is_empty() {
+                        p.status_note = Some(text.clone());
+                    }
+                }
             }
             if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
                 if s.active != wid {
@@ -2223,11 +2323,6 @@ impl Server {
                 }
             }
         }
-        let text = match title {
-            Some(t) if !body.is_empty() => format!("{t}: {body}"),
-            Some(t) => t,
-            None => body,
-        };
         if !text.is_empty() {
             let osc = format!("\x1b]9;{text}\x07");
             for c in self.clients.values_mut().filter(|c| c.session == sid) {
@@ -2240,30 +2335,35 @@ impl Server {
     }
 
     fn jump_to_attention(&mut self, cid: Option<ClientId>, current_sid: SessionId) {
-        // Look for any pane with attention=true or window with bell=true, preferring
-        // other windows/panes first.
-        let mut target: Option<(SessionId, WindowId, PaneId)> = None;
+        // Prefer panes needing immediate attention (blocked, error, bell) first,
+        // then finished agent panes (`Done`).
+        let mut best: Option<(u8, SessionId, WindowId, PaneId)> = None;
         for s in &self.sessions {
             for w in &s.windows {
                 for pid in w.layout.panes() {
-                    let attn = self.panes.get(&pid).is_some_and(|p| p.attention);
-                    if attn || w.bell {
-                        let is_current = s.id == current_sid && s.active == w.id && w.active == pid;
-                        if !is_current {
-                            target = Some((s.id, w.id, pid));
-                            break;
-                        }
+                    let is_current = s.id == current_sid && s.active == w.id && w.active == pid;
+                    if is_current {
+                        continue;
+                    }
+                    let Some(p) = self.panes.get(&pid) else { continue };
+                    let score = if p.program_status == Some(crate::status::ProgramStatus::Blocked) {
+                        4
+                    } else if p.program_status == Some(crate::status::ProgramStatus::Error) {
+                        3
+                    } else if p.attention || w.bell {
+                        2
+                    } else if p.program_status == Some(crate::status::ProgramStatus::Done) {
+                        1
+                    } else {
+                        0
+                    };
+                    if score > 0 && best.is_none_or(|(b, ..)| score > b) {
+                        best = Some((score, s.id, w.id, pid));
                     }
                 }
-                if target.is_some() {
-                    break;
-                }
-            }
-            if target.is_some() {
-                break;
             }
         }
-        let Some((sid, wid, pid)) = target else {
+        let Some((_, sid, wid, pid)) = best else {
             self.message(cid, "no panes need attention");
             return;
         };
@@ -2411,6 +2511,20 @@ impl Server {
 
     fn bell(&mut self, pid: PaneId) {
         let Some((sid, wid)) = self.locate_pane(pid) else { return };
+        let is_focused = self.pane_is_focused(pid);
+        if !is_focused {
+            if let Some(p) = self.panes.get_mut(&pid) {
+                if p.agent.is_some()
+                    && !p.status_explicit
+                    && !matches!(
+                        p.program_status,
+                        Some(crate::status::ProgramStatus::Blocked | crate::status::ProgramStatus::Error)
+                    )
+                {
+                    p.set_status(Some(crate::status::ProgramStatus::Blocked), None, false);
+                }
+            }
+        }
         let Some(session) = self.sessions.iter_mut().find(|s| s.id == sid) else { return };
         if session.active != wid {
             if let Some(w) = session.windows.iter_mut().find(|w| w.id == wid) {
@@ -2530,14 +2644,26 @@ impl Server {
         self.dirty = true;
         match client.overlay.as_mut() {
             Some(Overlay::Prompt(p)) => {
-                p.text.push_str(text.lines().next().unwrap_or(""));
+                p.input.insert_str(text.lines().next().unwrap_or(""));
                 return;
             }
             Some(Overlay::Picker(p)) => {
                 // In the session manager a paste starts a filter, so it shows.
                 p.filtering = true;
-                p.query.push_str(text.lines().next().unwrap_or(""));
+                p.query.insert_str(text.lines().next().unwrap_or(""));
                 p.refilter();
+                return;
+            }
+            Some(Overlay::Settings(panel)) => {
+                let line = text.lines().next().unwrap_or("");
+                match &mut panel.mode {
+                    settings::Mode::Edit(input) => input.insert_str(line),
+                    settings::Mode::Browse => {
+                        panel.query.insert_str(line);
+                        panel.select_best(&self.config);
+                    }
+                    settings::Mode::Capture => {}
+                }
                 return;
             }
             Some(Overlay::Popup { pane, .. }) => {
@@ -2646,11 +2772,11 @@ impl Server {
             Char('r') if ctrl => pane.toggle_selection(SelectionType::Block),
             Char('f') if ctrl => {
                 if let Some(c) = self.clients.get_mut(&cid) {
-                    c.overlay = Some(Overlay::Prompt(Prompt {
-                        title: "Find in scrollback".into(),
-                        text: String::new(),
-                        kind: PromptKind::Search { pane: pid, forward: false },
-                    }));
+                    c.overlay = Some(Overlay::Prompt(Prompt::new(
+                        "Find in scrollback",
+                        "",
+                        PromptKind::Search { pane: pid, forward: false },
+                    )));
                 }
             }
             F(3) | Char('g') if key.code == F(3) || ctrl => {
@@ -2737,7 +2863,7 @@ impl Server {
                 PageUp => p.move_by(-10),
                 PageDown => p.move_by(10),
                 _ => {
-                    if edit_text(&mut p.query, key) {
+                    if p.query.handle_key(key) == TextEdit::Changed {
                         p.refilter();
                     }
                 }
@@ -2745,11 +2871,11 @@ impl Server {
             Overlay::Prompt(p) => match key.code {
                 _ if cancel => keep = false,
                 Enter => {
-                    submitted = Some((p.kind.clone(), p.text.clone()));
+                    submitted = Some((p.kind.clone(), p.input.text.clone()));
                     keep = false;
                 }
                 _ => {
-                    edit_text(&mut p.text, key);
+                    p.input.handle_key(key);
                 }
             },
             Overlay::Settings(panel) => keep = self.settings_key(cid, panel, key),
@@ -2850,6 +2976,7 @@ impl Server {
                     if let Some(session) = self.sessions.iter_mut().find(|x| x.id == s) {
                         session.select(w);
                     }
+                    self.acknowledge_active(s);
                 }
                 Target::Pane(s, w, p) => {
                     self.switch_client(cid, s);
@@ -2916,11 +3043,11 @@ impl Server {
                 self.run_action(Some(cid), sid, Action::NewSession);
                 return;
             }
-            ('r', Some(t)) => Overlay::Prompt(Prompt {
-                title: "Rename session".into(),
-                text: name(self).unwrap_or_default(),
-                kind: PromptKind::RenameSession(t),
-            }),
+            ('r', Some(t)) => Overlay::Prompt(Prompt::new(
+                "Rename session",
+                name(self).unwrap_or_default(),
+                PromptKind::RenameSession(t),
+            )),
             ('x', Some(t)) => Overlay::Confirm(Confirm {
                 text: format!("Kill session {} and everything running in it?", name(self).unwrap_or_default()),
                 then: Kill::Session(t),
@@ -3021,10 +3148,14 @@ impl Server {
         let last_click = client.last_click;
         if drag.is_none() && status_row == Some(m.row) {
             let tab = client.tabs.iter().find(|(a, b, _)| m.col >= *a && m.col < *b).map(|t| t.2);
+            let on_agents = client.agent_pill.is_some_and(|(a, b)| m.col >= a && m.col < b);
             match m.kind {
                 MouseKind::Down(MouseButton::Left) => {
-                    if let (Some(wid), Some(s)) = (tab, self.sessions.iter_mut().find(|s| s.id == sid)) {
+                    if on_agents {
+                        self.run_action(Some(cid), sid, Action::Agents);
+                    } else if let (Some(wid), Some(s)) = (tab, self.sessions.iter_mut().find(|s| s.id == sid)) {
                         s.select(wid);
+                        self.acknowledge_active(sid);
                         self.dirty = true;
                     }
                 }
@@ -3216,11 +3347,15 @@ impl Server {
                 let next = if action == Action::NextWindow { (i + 1) % n } else { (i + n - 1) % n };
                 let wid = s.windows[next].id;
                 s.select(wid);
+                self.acknowledge_active(sid);
             }
             Action::LastWindow => {
                 let s = &mut self.sessions[sidx];
                 match s.last.filter(|l| s.windows.iter().any(|w| w.id == *l)) {
-                    Some(l) => s.select(l),
+                    Some(l) => {
+                        s.select(l);
+                        self.acknowledge_active(sid);
+                    }
                     None => self.message(cid, "no previous window"),
                 }
             }
@@ -3228,7 +3363,10 @@ impl Server {
                 let s = &mut self.sessions[sidx];
                 let index = if n == 0 { 9 } else { n - 1 };
                 match s.windows.get(index).map(|w| w.id) {
-                    Some(wid) => s.select(wid),
+                    Some(wid) => {
+                        s.select(wid);
+                        self.acknowledge_active(sid);
+                    }
                     None => self.message(cid, format!("no window {n}")),
                 }
             }
@@ -3249,10 +3387,7 @@ impl Server {
             }
             Action::RenameWindow => {
                 let text = window_title(self.sessions[sidx].window(), &self.panes);
-                set_overlay(
-                    self,
-                    Overlay::Prompt(Prompt { title: "Rename window".into(), text, kind: PromptKind::RenameWindow }),
-                );
+                set_overlay(self, Overlay::Prompt(Prompt::new("Rename window", text, PromptKind::RenameWindow)));
             }
             Action::MoveWindowLeft | Action::MoveWindowRight => {
                 let s = &mut self.sessions[sidx];
@@ -3450,11 +3585,7 @@ impl Server {
             // ----- sessions -----
             Action::NewSession => set_overlay(
                 self,
-                Overlay::Prompt(Prompt {
-                    title: "New session name (empty for a number)".into(),
-                    text: String::new(),
-                    kind: PromptKind::NewSession,
-                }),
+                Overlay::Prompt(Prompt::new("New session name (empty for a number)", "", PromptKind::NewSession)),
             ),
             Action::NextSession | Action::PrevSession => {
                 let n = self.sessions.len();
@@ -3473,14 +3604,7 @@ impl Server {
             }
             Action::RenameSession => {
                 let text = self.sessions[sidx].name.clone();
-                set_overlay(
-                    self,
-                    Overlay::Prompt(Prompt {
-                        title: "Rename session".into(),
-                        text,
-                        kind: PromptKind::RenameSession(sid),
-                    }),
-                );
+                set_overlay(self, Overlay::Prompt(Prompt::new("Rename session", text, PromptKind::RenameSession(sid))));
             }
             Action::KillSession => {
                 if cid.is_some() {
@@ -3510,6 +3634,10 @@ impl Server {
                 let picker = self.build_sessions(sid);
                 set_overlay(self, Overlay::Picker(picker));
             }
+            Action::Agents => match self.build_agents(sid) {
+                Some(picker) => set_overlay(self, Overlay::Picker(picker)),
+                None => self.message(cid, "no active agents"),
+            },
             Action::NextAttention => self.jump_to_attention(cid, sid),
             Action::SaveSessions => match self.save_sessions_now() {
                 Ok(n) => self.message(cid, format!("saved {n} session{}", if n == 1 { "" } else { "s" })),
@@ -3704,15 +3832,16 @@ impl Server {
                     _ => {}
                 }
             }
-            Mode::Edit(mut text) => {
+            Mode::Edit(mut input) => {
                 if cancel {
                     panel.mode = Mode::Browse;
                 } else if key.code == Enter && plain {
                     if let Some(set) = setting {
+                        let text = input.as_str();
                         let value = if text.trim().is_empty() && set.kind == Kind::Text {
                             Ok(None)
                         } else {
-                            settings::parse_input(set, &text).map(Some)
+                            settings::parse_input(set, text).map(Some)
                         };
                         match value {
                             Ok(v) => {
@@ -3726,8 +3855,8 @@ impl Server {
                         }
                     }
                 } else {
-                    edit_text(&mut text, key);
-                    panel.mode = Mode::Edit(text);
+                    input.handle_key(key);
+                    panel.mode = Mode::Edit(input);
                 }
             }
             Mode::Browse => match key.code {
@@ -3796,7 +3925,7 @@ impl Server {
                                         Kind::Number { .. } => settings::number(set, &self.config).to_string(),
                                         _ => now,
                                     };
-                                    panel.mode = Mode::Edit(start);
+                                    panel.mode = Mode::Edit(TextInput::from_text(start));
                                     None
                                 }
                                 _ => None,
@@ -3812,7 +3941,7 @@ impl Server {
                     }
                 }
                 _ => {
-                    if edit_text(&mut panel.query, key) {
+                    if panel.query.handle_key(key) == TextEdit::Changed {
                         panel.select_best(&self.config);
                     }
                 }
@@ -3862,8 +3991,9 @@ impl Server {
                 if panes.len() > 1 {
                     for (n, pid) in panes.iter().enumerate() {
                         let Some(p) = self.panes.get(pid) else { continue };
+                        let badge = p.program_status.map_or("", |st| st.symbol());
                         items.push(PickItem {
-                            label: format!("{}.{} {}", i + 1, n + 1, p.name),
+                            label: format!("{}.{} {}{badge}", i + 1, n + 1, p.name),
                             detail: p.cwd().map(tidy).unwrap_or_default(),
                             indent: 2,
                             current: false,
@@ -3874,6 +4004,77 @@ impl Server {
             }
         }
         Picker::new("Go to", items)
+    }
+
+    /// Overview of all running AI agent panes (and any pane reporting an
+    /// explicit status or needing attention) across all sessions, most urgent first.
+    fn build_agents(&self, current: SessionId) -> Option<Picker> {
+        let now = Instant::now();
+        let mut entries: Vec<(u8, u64, PickItem)> = Vec::new();
+        for s in &self.sessions {
+            for (i, w) in s.windows.iter().enumerate() {
+                let win_title = window_title(w, &self.panes);
+                for pid in w.layout.panes() {
+                    let Some(p) = self.panes.get(&pid) else { continue };
+                    if p.agent.is_none() && p.program_status.is_none() && !p.attention {
+                        continue;
+                    }
+                    let status = p.program_status.unwrap_or(if p.attention {
+                        crate::status::ProgramStatus::Blocked
+                    } else {
+                        crate::status::ProgramStatus::Idle
+                    });
+                    let urgency = status.urgency();
+                    let age = p.status_since.map(|t| now.duration_since(t).as_secs()).unwrap_or(0);
+                    let agent_name = p.agent.as_deref().unwrap_or(&p.name);
+                    let loc = format!("{}:{} {}", s.name, i + 1, win_title);
+                    let label = format!("{} {}  {}", status.icon(), agent_name, loc);
+
+                    let mut parts: Vec<String> = Vec::new();
+                    let state_text = if age > 0 && status != crate::status::ProgramStatus::Idle {
+                        format!("{} {}", status.label(), format_age(age))
+                    } else {
+                        status.label().to_string()
+                    };
+                    parts.push(state_text);
+                    if let Some(note) = &p.status_note {
+                        parts.push(note.clone());
+                    } else if !p.title.is_empty() && !p.title.eq_ignore_ascii_case(agent_name) {
+                        parts.push(p.title.clone());
+                    }
+                    if let Some((dir, branch)) = &p.place {
+                        let base =
+                            dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| tidy_path(dir));
+                        match branch {
+                            Some(b) => parts.push(format!("{base} ({b})")),
+                            None => parts.push(base),
+                        }
+                    }
+                    let is_current = s.id == current && w.id == s.active && w.active == pid;
+                    entries.push((
+                        urgency,
+                        age,
+                        PickItem {
+                            label,
+                            detail: parts.join(" · "),
+                            indent: 0,
+                            current: is_current,
+                            target: Target::Pane(s.id, w.id, pid),
+                        },
+                    ));
+                }
+            }
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        // Highest urgency first; within the same urgency, longest-waiting/oldest first.
+        entries.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        let items: Vec<PickItem> = entries.into_iter().map(|(_, _, item)| item).collect();
+        let mut picker = Picker::new("Agents", items);
+        // Select the most urgent agent at the top rather than the current pane.
+        picker.selected = 0;
+        Some(picker)
     }
 
     /// The session manager: one row per session with its windows and the
@@ -3960,9 +4161,20 @@ fn send_text(link: &Link, mut text: String) {
 }
 
 pub fn default_socket() -> PathBuf {
-    match std::env::var_os("NERDMUX_SOCKET").filter(|s| !s.is_empty()) {
-        Some(s) => PathBuf::from(s),
-        None => runtime_dir().join("default.sock"),
+    std::env::var_os("NERDMUX_SOCKET")
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var_os("NERDMUX").filter(|s| !s.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| runtime_dir().join("default.sock"))
+}
+
+fn format_age(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m{}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
     }
 }
 

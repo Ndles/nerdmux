@@ -169,6 +169,8 @@ pub struct Config {
     pub restore: bool,
     /// Programs started again on restore, on top of the built-in safe ones.
     pub restore_programs: Vec<String>,
+    /// Foreground programs recognized as AI coding agents for passive status tracking.
+    pub agents: Vec<String>,
     pub theme: Theme,
     /// Problems found while loading; shown to the user on attach.
     pub warnings: Vec<String>,
@@ -202,6 +204,7 @@ impl Default for Config {
             extended_keys: true,
             restore: true,
             restore_programs: Vec::new(),
+            agents: ["claude", "agy", "codex", "gemini", "opencode", "aider"].into_iter().map(String::from).collect(),
             theme: Theme::default(),
             warnings: Vec::new(),
         }
@@ -234,6 +237,7 @@ struct Raw {
     extended_keys: Option<bool>,
     restore: Option<bool>,
     restore_programs: Option<Vec<String>>,
+    agents: Option<Vec<String>>,
     theme: BTreeMap<String, ThemeValue>,
     keys: RawKeys,
     #[serde(flatten)]
@@ -520,6 +524,9 @@ impl Config {
         if let Some(b) = raw.extended_keys {
             c.extended_keys = b;
         }
+        if let Some(list) = raw.agents {
+            c.agents = list.into_iter().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect();
+        }
         layer_theme(&mut c.theme, raw.theme, themes, "config", &mut c.warnings);
         let mut warnings = Vec::new();
         let mut apply = |table: &mut Table, entries: &BTreeMap<String, String>, which: &str| {
@@ -670,6 +677,7 @@ prompt = true                # give new shells (bash, zsh, fish) the nerdmux pro
 prompt_mark = "∷"            # what that prompt shows, in the accent color
 restore = true               # after a crash or reboot, offer to bring the sessions back
 # restore_programs = ["k9s"] # started again on restore, besides nvim, less, htop, lazygit, ...
+# agents = ["claude", "agy", "codex", "gemini", "opencode", "aider"] # AI CLIs tracked in the agent overview
 # copy_command = "pbcopy"    # extra clipboard command; OSC 52 is always sent
 term = "xterm-256color"      # $TERM inside panes
 

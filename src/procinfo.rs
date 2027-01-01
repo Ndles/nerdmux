@@ -186,9 +186,106 @@ pub fn git_branch(dir: &std::path::Path) -> Option<String> {
     None
 }
 
+/// Recognize an AI coding agent from a process's short name (`comm`) and
+/// command line (`argv`), matching against the configured `agents` list.
+/// Handles native binaries, versioned launchers (e.g. `.../claude/versions/2.x`),
+/// and Node/Python/Bun-wrapped CLIs without false-matching arguments to editors.
+pub fn detect_agent(comm: Option<&str>, cmdline: Option<&[String]>, agents: &[String]) -> Option<String> {
+    if agents.is_empty() {
+        return None;
+    }
+    let matches_token = |token: &str, agent: &str| -> bool {
+        let low = token.to_ascii_lowercase();
+        low == agent
+            || low.starts_with(&format!("{agent}-"))
+            || (agent == "agy" && (low == "antigravity" || low == "antigravity-cli"))
+    };
+    fn basename(s: &str) -> &str {
+        s.rsplit(['/', '\\']).next().unwrap_or(s)
+    }
+    if let Some(c) = comm {
+        for agent in agents {
+            if matches_token(c, agent) {
+                return Some(agent.clone());
+            }
+        }
+    }
+    let args = cmdline?;
+    let argv0 = args.first()?;
+    let bin0 = basename(argv0);
+    for agent in agents {
+        if matches_token(bin0, agent) {
+            return Some(agent.clone());
+        }
+        // Versioned installs like `~/.local/share/claude/versions/2.1.75`.
+        let lower0 = argv0.to_ascii_lowercase();
+        if lower0.contains(&format!("/{agent}/versions/")) || lower0.contains(&format!("/{agent}-")) {
+            return Some(agent.clone());
+        }
+    }
+    // Interpreted CLIs (`node .../claude`, `python3 .../aider`, `bun ...`).
+    let runtime = matches!(
+        bin0.to_ascii_lowercase().as_str(),
+        "node" | "nodejs" | "bun" | "deno" | "python" | "python3" | "uv" | "npx" | "tsx" | "ruby" | "env"
+    );
+    if runtime {
+        for arg in args.iter().skip(1).take(3) {
+            if arg.starts_with('-') {
+                continue;
+            }
+            let b = basename(arg);
+            let lower = arg.to_ascii_lowercase();
+            for agent in agents {
+                if matches_token(b, agent)
+                    || (lower.contains("node_modules")
+                        && (lower.contains(&format!("/{agent}/")) || lower.contains(&format!("/{agent}-"))))
+                {
+                    return Some(agent.clone());
+                }
+            }
+            break;
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_native_versioned_and_wrapped_agents() {
+        let agents: Vec<String> = ["claude", "agy", "codex", "gemini", "aider"].into_iter().map(String::from).collect();
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(detect_agent(Some("claude"), None, &agents).as_deref(), Some("claude"));
+        assert_eq!(detect_agent(Some("agy"), None, &agents).as_deref(), Some("agy"));
+        assert_eq!(
+            detect_agent(Some("2.1.75"), Some(&s(&["/home/u/.local/share/claude/versions/2.1.75"])), &agents)
+                .as_deref(),
+            Some("claude")
+        );
+        assert_eq!(
+            detect_agent(Some("node"), Some(&s(&["node", "/usr/local/bin/claude", "--resume"])), &agents).as_deref(),
+            Some("claude")
+        );
+        assert_eq!(
+            detect_agent(
+                Some("node"),
+                Some(&s(&["node", "/opt/lib/node_modules/@anthropic-ai/claude-code/cli.js"])),
+                &agents
+            )
+            .as_deref(),
+            Some("claude")
+        );
+        assert_eq!(
+            detect_agent(Some("python3"), Some(&s(&["python3", "/usr/bin/aider"])), &agents).as_deref(),
+            Some("aider")
+        );
+        // Editing a file inside a directory named `claude` must NOT trigger detection.
+        assert_eq!(detect_agent(Some("nvim"), Some(&s(&["nvim", "/home/u/claude/notes.md"])), &agents), None);
+        assert_eq!(detect_agent(Some("bash"), Some(&s(&["bash"])), &agents), None);
+    }
 
     #[test]
     fn finds_the_branch_from_a_subdirectory() {

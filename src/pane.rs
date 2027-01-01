@@ -113,6 +113,10 @@ pub struct Pane {
     parser: Processor,
     /// Spots the status requests the emulator leaves unanswered.
     status: status::Scanner,
+    /// Spots xterm `modifyOtherKeys` sequences the emulator ignores.
+    mod_keys_scanner: status::ModKeysScanner,
+    /// Active xterm `modifyOtherKeys` level (0..=2) per screen (main / alternate).
+    modify_other_keys: [u8; 2],
     /// Spots OSC 133 (prompt marks) and OSC 7 (working directory).
     osc: status::OscScanner,
     events: Arc<Mutex<Vec<TermEvent>>>,
@@ -153,8 +157,24 @@ pub struct Pane {
     pub prompt_ready: bool,
     /// Last command exit code reported via OSC 133;D.
     pub last_exit_code: Option<i32>,
-    /// Agent/program status reported via OSC 7501.
+    /// Agent/program status reported via OSC 7501, `nerdmux status`, or passive agent detection.
     pub program_status: Option<status::ProgramStatus>,
+    /// True when `program_status` came from explicit OSC 7501 / `nerdmux status`.
+    pub status_explicit: bool,
+    /// Optional short status message (from `nerdmux status -m`, OSC 7501 `msg=`, or notification).
+    pub status_note: Option<String>,
+    /// When `program_status` (or agent detection) last changed, for elapsed time display.
+    pub status_since: Option<Instant>,
+    /// Detected AI CLI agent name (e.g. "claude", "agy") when foreground process matches `config.agents`.
+    pub agent: Option<String>,
+    /// Last time this pane produced output bytes (for passive working -> done detection).
+    last_output_at: Option<Instant>,
+    /// Start of the current continuous output burst.
+    burst_started_at: Option<Instant>,
+    /// Cumulative bytes seen in the current output burst.
+    burst_bytes: usize,
+    /// Last time the user typed or pasted into this pane.
+    last_input_at: Option<Instant>,
     /// Progress percentage (0..=100) reported via OSC 9;4.
     pub progress: Option<u8>,
     /// Pane needs user attention (OSC 7501 blocked/error or notification while unfocused).
@@ -299,6 +319,7 @@ impl Pane {
         let config = TermConfig {
             scrolling_history: opts.scrollback,
             default_cursor_style: CursorStyle { shape: UNSET_CURSOR, blinking: false },
+            kitty_keyboard: true,
             ..TermConfig::default()
         };
         let size = TermSize { cols: cols as usize, rows: rows as usize };
@@ -308,6 +329,8 @@ impl Pane {
             term,
             parser: Processor::new(),
             status: status::Scanner::default(),
+            mod_keys_scanner: status::ModKeysScanner::default(),
+            modify_other_keys: [0; 2],
             osc: status::OscScanner::default(),
             events,
             master: pair.master,
@@ -332,6 +355,14 @@ impl Pane {
             prompt_ready: false,
             last_exit_code: None,
             program_status: None,
+            status_explicit: false,
+            status_note: None,
+            status_since: None,
+            agent: None,
+            last_output_at: None,
+            burst_started_at: None,
+            burst_bytes: 0,
+            last_input_at: None,
             progress: None,
             attention: false,
             pending_notify: None,
@@ -408,20 +439,26 @@ impl Pane {
                         }
                     }
                     status::OscEvent::Cwd(path) => self.osc_cwd = Some(path),
-                    status::OscEvent::ProgramStatus(st) => {
-                        self.program_status = st;
-                        if st.is_some_and(status::ProgramStatus::needs_attention) {
-                            self.attention = true;
-                        } else if matches!(
-                            st,
-                            None | Some(status::ProgramStatus::Idle | status::ProgramStatus::Working)
-                        ) {
-                            self.attention = false;
-                        }
+                    status::OscEvent::ProgramStatus { status: st, note } => {
+                        self.set_status(st, note, true);
                     }
                     status::OscEvent::Progress(pct) => self.progress = pct,
                     status::OscEvent::Notify { title, body } => {
                         self.pending_notify = Some((title, body));
+                    }
+                }
+            }
+            if let Some(ev) = self.mod_keys_scanner.push(*b) {
+                self.parser.advance(&mut self.term, &bytes[start..=i]);
+                start = i + 1;
+                self.sync_scroll_marks();
+                notices.extend(self.drain_events());
+                let slot = usize::from(self.mode().contains(TermMode::ALT_SCREEN));
+                match ev {
+                    status::ModKeysEvent::Set(level) => self.modify_other_keys[slot] = level,
+                    status::ModKeysEvent::Query => {
+                        let level = self.modify_other_keys[slot];
+                        self.write(format!("\x1b[>4;{level}m").into_bytes());
                     }
                 }
             }
@@ -438,8 +475,83 @@ impl Pane {
         }
         self.parser.advance(&mut self.term, &bytes[start..]);
         self.sync_scroll_marks();
+        if !bytes.is_empty() {
+            let now = Instant::now();
+            if self.agent.is_some() && !self.status_explicit {
+                let quiet_since_input =
+                    self.last_input_at.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(300));
+                if quiet_since_input {
+                    let continuing =
+                        self.last_output_at.is_some_and(|t| now.duration_since(t) <= Duration::from_millis(2500));
+                    if continuing {
+                        self.burst_bytes = self.burst_bytes.saturating_add(bytes.len());
+                    } else {
+                        self.burst_started_at = Some(now);
+                        self.burst_bytes = bytes.len();
+                    }
+                    let sustained = self.burst_bytes >= 256
+                        || self.burst_started_at.is_some_and(|s| now.duration_since(s) >= Duration::from_millis(1500));
+                    if sustained && self.program_status != Some(status::ProgramStatus::Working) {
+                        self.set_status(Some(status::ProgramStatus::Working), None, false);
+                    }
+                }
+            }
+            self.last_output_at = Some(now);
+        }
         notices.extend(self.drain_events());
         notices
+    }
+
+    /// Update this pane's program/agent status. Explicit updates (OSC 7501 or
+    /// `nerdmux status`) override passive activity detection until cleared or
+    /// the agent exits.
+    pub fn set_status(&mut self, st: Option<status::ProgramStatus>, note: Option<String>, explicit: bool) {
+        if self.program_status != st {
+            self.status_since = st.map(|_| Instant::now());
+        } else if self.status_since.is_none() && st.is_some() {
+            self.status_since = Some(Instant::now());
+        }
+        self.program_status = st;
+        self.status_explicit = explicit && st.is_some();
+        match (st, note) {
+            (_, Some(n)) if !n.is_empty() => self.status_note = Some(n),
+            (None | Some(status::ProgramStatus::Idle), _) => self.status_note = None,
+            (Some(_), None) if explicit => self.status_note = None,
+            _ => {}
+        }
+        if st.is_some_and(status::ProgramStatus::needs_attention) {
+            self.attention = true;
+        } else if matches!(st, None | Some(status::ProgramStatus::Idle | status::ProgramStatus::Working)) {
+            self.attention = false;
+        }
+    }
+
+    /// Called when the user focuses this pane: clear attention and acknowledge
+    /// finished/passively-blocked status.
+    pub fn note_focused(&mut self) {
+        self.attention = false;
+        let clear_to_idle = matches!(self.program_status, Some(status::ProgramStatus::Done))
+            || (!self.status_explicit && matches!(self.program_status, Some(status::ProgramStatus::Blocked)));
+        if clear_to_idle {
+            let next = self.agent.is_some().then_some(status::ProgramStatus::Idle);
+            self.set_status(next, None, false);
+        }
+    }
+
+    /// Periodic passive transition: when an agent stops producing output for 3s,
+    /// mark it Done (if unfocused) or Idle (if the user is already watching it).
+    pub fn tick_passive_status(&mut self, now: Instant, focused: bool) -> bool {
+        if self.agent.is_none() || self.status_explicit || self.program_status != Some(status::ProgramStatus::Working) {
+            return false;
+        }
+        if self.last_output_at.is_some_and(|t| now.duration_since(t) >= Duration::from_secs(3)) {
+            let next = if focused { status::ProgramStatus::Idle } else { status::ProgramStatus::Done };
+            self.set_status(Some(next), None, false);
+            self.burst_started_at = None;
+            self.burst_bytes = 0;
+            return true;
+        }
+        false
     }
 
     /// A program may start a synchronized update and never finish it; the
@@ -513,6 +625,10 @@ impl Pane {
         *self.term.mode()
     }
 
+    pub fn modify_other_keys(&self) -> u8 {
+        self.modify_other_keys[usize::from(self.mode().contains(TermMode::ALT_SCREEN))]
+    }
+
     pub fn in_copy_mode(&self) -> bool {
         self.copy.is_some()
     }
@@ -528,14 +644,28 @@ impl Pane {
     pub fn send_key(&mut self, key: Key) {
         self.touched = true;
         self.attention = false;
+        self.last_input_at = Some(Instant::now());
+        self.burst_started_at = None;
+        self.burst_bytes = 0;
+        if matches!(
+            self.program_status,
+            Some(status::ProgramStatus::Done | status::ProgramStatus::Blocked | status::ProgramStatus::Error)
+        ) && (!self.status_explicit || matches!(self.program_status, Some(status::ProgramStatus::Done)))
+        {
+            let next = self.agent.is_some().then_some(status::ProgramStatus::Idle);
+            self.set_status(next, None, false);
+        }
         self.snap_to_bottom();
-        let bytes = input::encode_key(key, self.mode());
+        let bytes = input::encode_key_with(key, self.mode(), self.modify_other_keys());
         self.write(bytes);
     }
 
     pub fn send_paste(&mut self, text: &str) {
         self.touched = true;
         self.attention = false;
+        self.last_input_at = Some(Instant::now());
+        self.burst_started_at = None;
+        self.burst_bytes = 0;
         self.snap_to_bottom();
         let bytes = input::encode_paste(text, self.mode());
         self.write(bytes);
@@ -847,13 +977,14 @@ impl Pane {
         Some((self.foreground_pid(), self.pid.map(|p| p as i32)))
     }
 
-    /// Apply foreground program name, directory and git branch gathered
-    /// off-thread. Returns true when any of them changed.
+    /// Apply foreground program name, directory, git branch and detected agent
+    /// gathered off-thread. Returns true when any of them changed.
     pub fn apply_poll(
         &mut self,
         fg: Option<i32>,
         name: Option<String>,
         place: Option<(PathBuf, Option<String>)>,
+        agent: Option<String>,
     ) -> bool {
         let mut changed = false;
         if !self.title.is_empty() && self.title_owner != fg {
@@ -865,6 +996,23 @@ impl Pane {
                 self.name = n;
                 changed = true;
             }
+        }
+        if agent != self.agent {
+            let was_agent = self.agent.is_some();
+            self.agent = agent;
+            if self.agent.is_some() && self.status_since.is_none() {
+                self.status_since = Some(Instant::now());
+            } else if was_agent && self.agent.is_none() {
+                self.program_status = None;
+                self.status_explicit = false;
+                self.status_note = None;
+                self.status_since = None;
+                self.attention = false;
+                self.progress = None;
+                self.burst_started_at = None;
+                self.burst_bytes = 0;
+            }
+            changed = true;
         }
         let place = match (&self.name, &self.osc_cwd, place) {
             // Over SSH, `/proc` only sees the local `ssh` process's CWD; prefer

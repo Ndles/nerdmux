@@ -50,6 +50,10 @@ USAGE
   nerdmux panes [-t NAME]       list panes, one per line, tab-separated: session,
                                 window number, window name, pane, active, columns,
                                 rows, directory, program
+  nerdmux status [-t TARGET|-p PANE] [-m NOTE] [-q] STATUS
+                                set a pane's agent status (working, blocked, done,
+                                error, idle, clear); -q exits 0 outside nerdmux
+  nerdmux hooks [claude]        print hook config snippets for AI CLI tools
   nerdmux keys                     print the key bindings
   nerdmux config                   print an example config file
   nerdmux config --path            print where the config file lives
@@ -90,6 +94,46 @@ fn print_keys() {
     println!("  {}", names.join(", "));
     for w in &config.warnings {
         eprintln!("warning: {w}");
+    }
+}
+
+fn print_hooks(tool: Option<&str>) {
+    match tool.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("claude") => {
+            println!(
+                r#"Add to ~/.claude/settings.json to report exact Claude Code status to nerdmux:
+
+{{
+  "hooks": {{
+    "UserPromptSubmit": [
+      {{
+        "hooks": [
+          {{ "type": "command", "command": "nerdmux status -q working" }}
+        ]
+      }}
+    ],
+    "Notification": [
+      {{
+        "hooks": [
+          {{ "type": "command", "command": "nerdmux status -q blocked -m \"Needs input\"" }}
+        ]
+      }}
+    ],
+    "Stop": [
+      {{
+        "hooks": [
+          {{ "type": "command", "command": "nerdmux status -q done" }}
+        ]
+      }}
+    ]
+  }}
+}}
+
+Outside nerdmux, `-q` is a silent no-op. You can also set status from any tool or
+script with `nerdmux status <working|blocked|done|error|idle|clear> [-m NOTE]`."#
+            );
+        }
+        Some(other) => fail(&format!("no hook snippet for {other:?} (supported: claude)")),
     }
 }
 
@@ -181,6 +225,10 @@ pub fn main() {
         }
         "keys" => {
             print_keys();
+            return;
+        }
+        "hooks" => {
+            print_hooks(rest.first().map(String::as_str));
             return;
         }
         "config" => {
@@ -348,6 +396,35 @@ pub fn main() {
             Request::Capture { target, pane, lines }
         }
         "panes" | "list-panes" => Request::Panes { target: named(&["-t"], &rest) },
+        "status" => {
+            let (mut target, mut pane, mut message, mut quiet, mut state) = (None, None, None, false, None);
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "-t" => target = Some(it.next().cloned().unwrap_or_else(|| fail("-t needs a target"))),
+                    "-p" | "--pane" => pane = Some(pane_arg(it.next())),
+                    "-m" | "--message" => {
+                        message = Some(it.next().cloned().unwrap_or_else(|| fail("-m needs a message")));
+                    }
+                    "-q" | "--quiet" => quiet = true,
+                    other if other.starts_with('-') => fail(&format!("unknown option {other}")),
+                    other if state.is_none() => state = Some(other.to_string()),
+                    other => fail(&format!("unexpected argument {other}")),
+                }
+            }
+            let status =
+                state.unwrap_or_else(|| fail("status needs a state: working, blocked, done, error, idle, or clear"));
+            let pane = pane.or_else(|| current_pane(target.is_some()));
+            if quiet && target.is_none() && pane.is_none() {
+                return;
+            }
+            let req = Request::Status { target, pane, status, message };
+            if quiet {
+                let _ = client::run(&socket, req);
+                return;
+            }
+            req
+        }
         "popup" => {
             let (mut target, mut title, mut command) = (None, None, Vec::new());
             let mut it = rest.iter();
